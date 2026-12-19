@@ -417,3 +417,151 @@ it.skipIf(process.platform === 'win32')(
     expect(readFileSync(join(fixture.profileHome, '.claude.json'), 'utf8')).not.toContain('private')
   }
 )
+
+it('retires proven provider copies once without rewriting account edits or the personal home', async () => {
+  const fixture = { ...profileFixture(), firstSetup: false }
+  const { defaultHome, profileHome } = fixture
+  const server = { command: 'tool', headers: { Authorization: 'personal' } }
+  const own = { ...server, command: 'my-tool' }
+  const env = {
+    ANTHROPIC_BASE_URL: 'personal',
+    Anthropic_Auth_Token: 'token',
+    AWS_PROFILE: 'shared'
+  }
+  const prefs = {
+    model: 'account',
+    theme: 'dark',
+    permissions: { allow: ['Read'] },
+    hooks: { Stop: [] }
+  }
+  const source = { apiKeyHelper: 'personal', env, mcpServers: { tool: server, other: server } }
+  const state = {
+    mcpServers: { tool: server },
+    projects: { repo: { mcpServers: { tool: server } } }
+  }
+  const settings = join(profileHome, 'settings.json')
+  const local = 'settings.local.json'
+  const legacy = '.config.json'
+  for (const [name, value] of Object.entries({
+    'settings.json': source,
+    [local]: { env },
+    [legacy]: state
+  })) {
+    for (const dir of [defaultHome, profileHome]) {
+      writeFileSync(join(dir, name), JSON.stringify(value))
+    }
+  }
+  writeFileSync(
+    settings,
+    JSON.stringify({
+      ...source,
+      ...prefs,
+      env: { ...env, COLOR: 'own' },
+      mcpServers: { tool: server, other: own }
+    })
+  )
+  writeFileSync(join(profileHome, '.claude.json'), JSON.stringify(state))
+  const snapshot = (dir: string) =>
+    readdirSync(dir).map((name) => {
+      const file = join(dir, name)
+      const entry = fs.statSync(file, { bigint: true })
+      return [name, entry.ino, entry.ctimeNs, entry.isFile() ? readFileSync(file, 'utf8') : null]
+    })
+  const personal = snapshot(defaultHome)
+  expect((await provisionClaudeProfile(fixture)).warnings).toEqual([])
+  expect(readdirSync(profileHome).sort()).toEqual(['.claude.json', 'settings.json'])
+  expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({
+    ...prefs,
+    env: { COLOR: 'own' },
+    mcpServers: { tool: { command: 'tool' }, other: own }
+  })
+  const cleaned = { mcpServers: { tool: { command: 'tool' } } }
+  expect(JSON.parse(readFileSync(join(profileHome, '.claude.json'), 'utf8'))).toEqual({
+    ...cleaned,
+    projects: { repo: cleaned }
+  })
+  const managed = () => [snapshot(profileHome), snapshot(join(profileHome, '..'))]
+  const after = managed()
+  expect((await provisionClaudeProfile(fixture)).warnings).toEqual([])
+  expect(managed()).toEqual(after)
+  writeFileSync(settings, JSON.stringify(source))
+  await provisionClaudeProfile(fixture)
+  expect(readFileSync(settings, 'utf8')).toBe(JSON.stringify(source))
+  expect(snapshot(defaultHome)).toEqual(personal)
+})
+
+it('keeps divergent local files and per-account provider settings byte for byte', async () => {
+  const fixture = { ...profileFixture(), firstSetup: false }
+  const personal = {
+    apiKeyHelper: 'personal',
+    env: { ANTHROPIC_BASE_URL: 'personal' },
+    theme: 'light'
+  }
+  const account = JSON.stringify({
+    apiKeyHelper: 'own',
+    env: { ANTHROPIC_BASE_URL: 'own' },
+    theme: 'dark'
+  })
+  const names = ['settings.json', 'settings.local.json', '.config.json']
+  for (const name of names) {
+    writeFileSync(join(fixture.defaultHome, name), JSON.stringify(personal))
+    writeFileSync(join(fixture.profileHome, name), account)
+  }
+  for (let i = 0; i < 2; i++) {
+    expect((await provisionClaudeProfile(fixture)).warnings).toEqual([])
+    for (const name of names) {
+      expect(readFileSync(join(fixture.profileHome, name), 'utf8')).toBe(account)
+    }
+  }
+})
+
+it.skipIf(process.platform === 'win32')(
+  'never edits a personal file through a managed link',
+  async () => {
+    const fixture = { ...profileFixture(), firstSetup: false }
+    const text = '{"apiKeyHelper":"personal"}'
+    for (const name of ['settings.json', 'settings.local.json', '.config.json']) {
+      const source = join(fixture.defaultHome, name)
+      writeFileSync(source, text)
+      const target = join(fixture.profileHome, name)
+      if (name === 'settings.json') {
+        linkSync(source, target)
+      } else {
+        symlinkSync(source, target)
+      }
+    }
+    await provisionClaudeProfile(fixture)
+    for (const name of readdirSync(fixture.defaultHome)) {
+      expect(readFileSync(join(fixture.defaultHome, name), 'utf8')).toBe(text)
+    }
+  }
+)
+
+it('leaves a managed copy intact on EIO and retries once provenance is readable', async () => {
+  const fixture = { ...profileFixture(), firstSetup: false }
+  const source = join(fixture.defaultHome, 'settings.json')
+  const target = join(fixture.profileHome, 'settings.json')
+  const text = '{"apiKeyHelper":"personal"}'
+  writeFileSync(source, text)
+  writeFileSync(target, text)
+  const local = join(fixture.profileHome, 'settings.local.json')
+  writeFileSync(join(fixture.defaultHome, 'settings.local.json'), text)
+  writeFileSync(local, text)
+  await vi.mocked(stat).withImplementation(
+    (path, options) => {
+      if (path === source) {
+        throw Object.assign(new Error('I/O error'), { code: 'EIO' })
+      }
+      return fs.promises.stat(path, options)
+    },
+    async () => {
+      expect((await provisionClaudeProfile(fixture)).surfaces['settings.json']).toBe('failed')
+      expect(readFileSync(target, 'utf8')).toBe(text)
+    }
+  )
+  expect(fs.existsSync(local)).toBe(false)
+  writeFileSync(local, text)
+  await provisionClaudeProfile(fixture)
+  expect(readFileSync(local, 'utf8')).toBe(text)
+  expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({})
+})

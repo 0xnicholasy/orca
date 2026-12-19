@@ -1,9 +1,12 @@
-import { createHash } from 'node:crypto'
 import { statSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { basename, dirname } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { lstatIfPresent as inspectFile } from '../../../filesystem/merged-directory-link'
 import { CLAUDE_AUTH_ENV_VARS, isAuthLikeCustomHeaders } from '../../runtime-auth/environment'
 import { writeFileAtomically } from '../../../filesystem/atomic-file-publication'
 import { readClaudeProfileObject, type ClaudeProfileRead } from '../claude-profile-paths'
+import { cleanCopiedSettings, digestValue, removeExactCopy } from './claude-profile-legacy-settings'
 import { privateProfileFiles } from './claude-profile-sharing'
 import { lstatIfPresent } from './claude-profile-prompt-history'
 import {
@@ -19,10 +22,6 @@ import {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function digestValue(entry: unknown): string {
-  return createHash('sha256').update(JSON.stringify(entry)).digest('hex')
 }
 
 // Digests, not values, so proxy keys in settings are not stored a second time.
@@ -126,7 +125,8 @@ export async function syncClaudeProfileSettings(
   source: string,
   target: string,
   record: string,
-  isPrivateFile = privateProfileFiles(dirname(source))
+  isPrivateFile = privateProfileFiles(dirname(source)),
+  migrate = false
 ): Promise<ClaudeProfileSurfaceOutcome> {
   if (lstatIfPresent(target)?.isSymbolicLink()) {
     return 'user-owned'
@@ -147,15 +147,36 @@ export async function syncClaudeProfileSettings(
     env: legacyEnvDigests(personal.env),
     mcpServers: isPlainRecord(personal.mcpServers) ? digestValue(personal.mcpServers) : undefined
   }
+  if (migrate) {
+    if ((await inspectFile(source))?.isSymbolicLink()) {
+      return 'user-owned'
+    }
+    const entry = await inspectFile(record)
+    if (entry && (!entry.isFile() || entry.nlink !== 1n)) {
+      return 'user-owned'
+    }
+  }
   const lastSync = readClaudeProfileObject(record)
   const digests = digestSettings(defaults)
+  const local = basename(source) === 'settings.local.json'
+  if (migrate && lastSync.kind === 'unavailable') {
+    throw new ClaudeProfileSurfaceError('unreadable', 'Profile settings record is unreadable')
+  }
   let outcome: ClaudeProfileSurfaceOutcome | undefined
+  if (
+    local &&
+    !Object.keys(defaults).length &&
+    migrate &&
+    (await removeExactCopy(source, target))
+  ) {
+    outcome = 'synced'
+  }
   let planned: { read: string; settings: Record<string, unknown> } | undefined
   // Write only once a fresh read matches the merge's input, so a save made meanwhile is merged too.
   for (let reads = 0; reads < 4 && !outcome; reads++) {
     const current = readClaudeProfileObject(target)
     // Replace a copy that does not parse, but never one that could not be read.
-    if (current.kind === 'unavailable' && !(current.error instanceof SyntaxError)) {
+    if (current.kind === 'unavailable' && (migrate || !(current.error instanceof SyntaxError))) {
       throw new ClaudeProfileSurfaceError('unreadable', 'Profile Claude settings are unreadable')
     }
     const read =
@@ -171,7 +192,30 @@ export async function syncClaudeProfileSettings(
       outcome = 'synced'
       continue
     }
-    const settings = mergeSettings(defaults, digests, current, lastSync, legacy)
+    if (
+      local &&
+      current.kind === 'absent' &&
+      lastSync.kind === 'present' &&
+      !Object.keys(defaults).length
+    ) {
+      return 'unchanged'
+    }
+    let settings: Record<string, unknown>
+    if (!migrate || current.kind !== 'present') {
+      settings = mergeSettings(defaults, digests, current, lastSync, legacy)
+    } else if (local) {
+      const copied =
+        isDeepStrictEqual(current.value, personal) &&
+        (await readFile(source)).equals(await readFile(target))
+      settings = copied ? defaults : current.value
+    } else {
+      settings = cleanCopiedSettings(
+        current.value,
+        personal,
+        defaults,
+        lastSync.kind === 'present' ? lastSync.value : {}
+      )
+    }
     const unchanged =
       current.kind === 'present'
         ? JSON.stringify(settings) === read

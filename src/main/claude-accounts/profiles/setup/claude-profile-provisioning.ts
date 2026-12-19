@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { isDefinitiveAbsence } from '../../../../shared/errors/definitive-filesystem-absence'
 import { updateClaudeGlobalConfig } from '../../../claude/configuration/claude-folder-trust-file'
@@ -16,6 +17,8 @@ import {
   type ClaudeProfileReport,
   type ClaudeProfileSurfaceOutcome
 } from '../claude-profile-report'
+import { lstatIfPresent as inspectFile } from '../../../filesystem/merged-directory-link'
+import { cleanCopiedState, removeExactCopy } from './claude-profile-legacy-settings'
 import { syncClaudeProfileSettings } from './claude-profile-settings'
 import { mergeClaudeProfileState, selectSharedClaudeProfileState } from './claude-profile-state'
 import {
@@ -132,7 +135,11 @@ function isSharedEntry(name: string): boolean {
   )
 }
 
-async function copyState(source: string, target: string): Promise<ClaudeProfileSurfaceOutcome> {
+async function copyState(
+  source: string,
+  target: string,
+  migrate: boolean
+): Promise<ClaudeProfileSurfaceOutcome> {
   if (lstatIfPresent(target)?.isSymbolicLink()) {
     return 'user-owned'
   }
@@ -161,7 +168,10 @@ async function copyState(source: string, target: string): Promise<ClaudeProfileS
   }
   // Preserve keys Claude added only in this account folder.
   const outcome = await updateClaudeGlobalConfig(target, (current) => {
-    const config = mergeClaudeProfileState(current, shared)
+    const config = mergeClaudeProfileState(
+      migrate ? cleanCopiedState(current, input.value, shared) : current,
+      shared
+    )
     return JSON.stringify(config) === JSON.stringify(current)
       ? { kind: 'unchanged' }
       : { kind: 'changed', config }
@@ -235,15 +245,30 @@ export async function provisionClaudeProfile(args: {
         : copyClaudeProfileFile(source, target)
     })
   }
+  // A failed read must not re-enable cleanup of account edits on other surfaces.
+  const syncSurface = (
+    name: string,
+    sync: (migrate: boolean) => Promise<ClaudeProfileSurfaceOutcome>
+  ) =>
+    runClaudeProfileSurface(report, name, async () => {
+      const marker = join(dirname(args.profileHome), `${name}.provider-cleanup-v1`)
+      if (await inspectFile(marker)) {
+        return sync(false)
+      }
+      const outcome = await sync(args.firstSetup === false)
+      await writeFile(marker, '', { flag: 'wx', mode: 0o600 })
+      return outcome
+    })
   for (const name of SETTINGS_FILES) {
-    await runClaudeProfileSurface(report, name, () => {
+    await syncSurface(name, (migrate) => {
       const source = join(defaultHome, name)
       // Keep separate sync records beside the setup marker, outside the folder Claude reads.
       return syncClaudeProfileSettings(
         source,
         join(args.profileHome, name),
         join(dirname(args.profileHome), name.replace('.json', '-sync.json')),
-        isPrivateFile
+        isPrivateFile,
+        migrate
       )
     })
   }
@@ -253,8 +278,20 @@ export async function provisionClaudeProfile(args: {
       homeDir: args.userHome,
       style: platform === 'win32' ? 'win32' : 'posix'
     })
-  await runClaudeProfileSurface(report, '.claude.json', async () =>
-    copyState(await statePath(args.userConfigDir), await statePath(args.profileHome))
-  )
+  await syncSurface('.claude.json', async (migrate) => {
+    const source = await statePath(args.userConfigDir)
+    if (migrate && (await inspectFile(source))?.isSymbolicLink()) {
+      return 'user-owned'
+    }
+    const legacy = join(args.profileHome, '.config.json')
+    if (migrate && source === join(defaultHome, '.config.json')) {
+      await removeExactCopy(source, legacy)
+    }
+    const target = await statePath(args.profileHome)
+    if (target === legacy) {
+      return 'user-owned'
+    }
+    return copyState(source, target, migrate)
+  })
   return report
 }
