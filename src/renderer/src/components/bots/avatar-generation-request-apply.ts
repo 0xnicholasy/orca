@@ -3,14 +3,11 @@
 import { toast } from 'sonner'
 import { translate } from '@/i18n/i18n'
 import { botRefKey, type BotRef } from '@/lib/bot-hosts'
-import { isMainWindow } from '@/lib/workspace/ownership/window-ownership-client'
 import type { Bot } from '../../../../shared/bot-types'
 import type {
   AvatarGenerationFailure,
   AvatarImageAgent
 } from '../../../../shared/avatar-generation/avatar-generation-contract'
-import { openBotSettings, openBotSettingsPage } from './bot-settings-open'
-import { askBotSettingsLeave } from './settings-view/bot-settings-leave-guard'
 
 /** The last picture made: the square 512 px PNG an upload would save, and what it was asked for. */
 export type GeneratedAvatar = { png: string; description: string }
@@ -52,21 +49,9 @@ export function failedForToast(name: string): void {
   )
 }
 
-// The picture waits in this window only, and Settings shows in the main one, so others open the bot's panel.
-async function reviewPicture(botId: string): Promise<void> {
-  if (await askBotSettingsLeave()) {
-    const open = isMainWindow() ? openBotSettingsPage : openBotSettings
-    open(botId)
-  }
-}
-
 export function readyForToast(ref: BotRef, name: string): void {
   toast(translate('bots.avatar.generate.readyFor', 'New picture ready for {{name}}', { name }), {
     id: `avatar-ready:${botRefKey(ref)}`,
-    duration: 10_000,
-    action: {
-      label: translate('bots.avatar.generate.review', 'Review'),
-      onClick: () => void reviewPicture(ref.id)
-    }
+    duration: 10_000
   })
 }
