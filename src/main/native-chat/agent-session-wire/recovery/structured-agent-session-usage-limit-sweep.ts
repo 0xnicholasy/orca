@@ -253,9 +253,13 @@ export async function runUsageLimitContinueSweep(args: {
         }
       }
     }
+    const retryAt =
+      attempt && attempt.count > 0 ? attempt.at + 60_000 * 2 ** (attempt.count - 1) : 0
     const selected = args.selected?.take(id, cut)
     if (selected) {
-      due.push(selected)
+      if (deps.now() >= retryAt) {
+        due.push(selected)
+      }
       continue
     }
     const canTry = cut && continuable(id, cut) && !attempt?.unconfirmed && (attempt?.count ?? 0) < 5
@@ -270,8 +274,6 @@ export async function runUsageLimitContinueSweep(args: {
       }
       continue
     }
-    const retryAt =
-      attempt && attempt.count > 0 ? attempt.at + 60_000 * 2 ** (attempt.count - 1) : 0
     const now = deps.now()
     if (holds.ready(id, cut, now, retryAt)) {
       due.push({ id, cut, at: attempt?.at ?? 0 })
