@@ -17,8 +17,8 @@ export const newHeldPathOf = (target: string): string =>
 export const heldPathForTarget = (held: string, path: string, target: string): string =>
   target !== path && held.startsWith(path) ? `${target}${held.slice(path.length)}` : held
 
-function isPidAlive(pid: number): boolean {
-  if (pid <= 0) {
+export function isLiveForeignPublisher(pid: number): boolean {
+  if (pid === process.pid || pid <= 0) {
     return false
   }
   try {
@@ -30,10 +30,14 @@ function isPidAlive(pid: number): boolean {
 }
 
 /** Puts a held file back at `target`, or beside it as `<target>.orca-kept-<hash>` if replaced. */
-export async function restoreHeldAgentConfigAt(held: string, target: string): Promise<boolean> {
+export async function restoreHeldAgentConfigAt(
+  held: string,
+  target: string,
+  read?: (path: string) => Promise<Buffer>
+): Promise<boolean> {
   let bytes: Buffer
   try {
-    bytes = await readFile(held)
+    bytes = await (read ?? readFile)(held)
   } catch (error) {
     if (isDefinitiveAbsence(error)) {
       return false
@@ -42,7 +46,12 @@ export async function restoreHeldAgentConfigAt(held: string, target: string): Pr
   }
   const kept = `${target}.orca-kept-${createHash('sha256').update(bytes).digest('hex').slice(0, 16)}`
   for (const dest of [target, kept]) {
-    const there = await readFile(dest).catch(() => null)
+    const there = await (read ?? readFile)(dest).catch((error: unknown) => {
+      if (read && !isDefinitiveAbsence(error)) {
+        throw error
+      }
+      return null
+    })
     if (there?.equals(bytes) || (there === null && (await linkWithoutReplacing(held, dest)))) {
       await rm(held, { force: true })
       if (dest === kept) {
@@ -60,12 +69,9 @@ export async function restoreHeldAgentConfigAt(held: string, target: string): Pr
  */
 export async function recoverStaleHeldConfigs(
   target: string,
-  directory?: { revision: string; clean: Map<string, string> }
+  read?: (path: string) => Promise<Buffer>
 ): Promise<{ recovered: boolean; liveForeignHold: boolean }> {
   const dir = dirname(target)
-  if (directory && directory.clean.get(dir) === directory.revision) {
-    return { recovered: false, liveForeignHold: false }
-  }
   const base = basename(target)
   const legacyName = `${base}${HELD_MARKER}`
   const scopedPrefix = `${legacyName}.`
@@ -77,10 +83,6 @@ export async function recoverStaleHeldConfigs(
       return { recovered: false, liveForeignHold: false }
     }
     throw error
-  }
-  if (directory && !entries.some((name) => name.includes(HELD_MARKER))) {
-    directory.clean.set(dir, directory.revision)
-    return { recovered: false, liveForeignHold: false }
   }
   const stale: string[] = []
   let liveForeignHold = false
@@ -97,7 +99,7 @@ export async function recoverStaleHeldConfigs(
       continue
     }
     const pid = Number(match[1])
-    if (pid !== process.pid && isPidAlive(pid)) {
+    if (isLiveForeignPublisher(pid)) {
       liveForeignHold = true
       continue
     }
@@ -109,7 +111,7 @@ export async function recoverStaleHeldConfigs(
   }
   let recovered = false
   for (const held of stale) {
-    if (await restoreHeldAgentConfigAt(held, target)) {
+    if (await restoreHeldAgentConfigAt(held, target, read)) {
       recovered = true
     }
   }

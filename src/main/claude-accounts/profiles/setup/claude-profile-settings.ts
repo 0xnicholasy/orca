@@ -2,8 +2,17 @@ import { basename, dirname } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { lstatIfPresent as inspectFile } from '../../../filesystem/merged-directory-link'
 import { CLAUDE_AUTH_ENV_VARS, isAuthLikeCustomHeaders } from '../../runtime-auth/environment'
-import { publishProfileFile, revision, unsafe } from './claude-profile-publication'
-import { readClaudeProfileObject, type ClaudeProfileRead } from '../claude-profile-paths'
+import {
+  type PendingCleanup,
+  publishProfileFile,
+  revision,
+  unsafe
+} from './claude-profile-publication'
+import {
+  parseProfileObject,
+  readProfileObjectAsync,
+  type ClaudeProfileRead
+} from '../claude-profile-paths'
 import { cleanCopiedSettings, digestValue } from './claude-profile-legacy-settings'
 import { privateProfileFiles } from './claude-profile-sharing'
 import {
@@ -123,7 +132,7 @@ export async function syncClaudeProfileSettings(
   target: string,
   record: string,
   isPrivateFile = privateProfileFiles(dirname(source)),
-  eligible?: string[]
+  eligible?: PendingCleanup
 ): Promise<ClaudeProfileSurfaceOutcome> {
   const original = await inspectFile(source)
   const previous = await inspectFile(record)
@@ -136,7 +145,7 @@ export async function syncClaudeProfileSettings(
   if (await isPrivateFile(source, 'settings')) {
     return 'absent'
   }
-  const input = readClaudeProfileObject(source)
+  const input = await readProfileObjectAsync(source)
   if (input.kind === 'unavailable') {
     throw new ClaudeProfileSurfaceError('unreadable', 'Personal Claude settings are unreadable')
   }
@@ -154,7 +163,7 @@ export async function syncClaudeProfileSettings(
     env: legacyEnvDigests(personal.env),
     mcpServers: isPlainRecord(personal.mcpServers) ? digestValue(personal.mcpServers) : undefined
   }
-  const lastSync = readClaudeProfileObject(record)
+  const lastSync = await readProfileObjectAsync(record)
   const digests = digestSettings(defaults)
   const local = basename(source) === 'settings.local.json'
   if (lastSync.kind === 'unavailable') {
@@ -166,7 +175,7 @@ export async function syncClaudeProfileSettings(
     if (unsafe(entry, original)) {
       return 'user-owned'
     }
-    const current = readClaudeProfileObject(target)
+    const current = await readProfileObjectAsync(target)
     if (current.kind === 'unavailable' && (eligible || !(current.error instanceof SyntaxError))) {
       throw new ClaudeProfileSurfaceError('unreadable', 'Profile Claude settings are unreadable')
     }
@@ -183,12 +192,18 @@ export async function syncClaudeProfileSettings(
     }
     let settings: Record<string, unknown>
     let remove = false
-    if (eligible && eligible[0] !== revision(entry)) {
-      // A retry must not replay an old digest over a later account save.
-      outcome = 'unchanged'
-      break
-    }
-    if (eligible && current.kind === 'present') {
+    if (eligible && eligible.revisions[0] !== revision(entry)) {
+      // A published target can be ahead of its record. Only replay subsequent personal changes.
+      const baseline = eligible.applied ? parseProfileObject(eligible.applied) : lastSync
+      if (baseline.kind === 'unavailable') {
+        throw new ClaudeProfileSurfaceError('unreadable', 'Pending settings record is unreadable')
+      }
+      if (baseline.kind !== 'present') {
+        outcome = 'unchanged'
+        break
+      }
+      settings = mergeSettings(defaults, digests, current, baseline, legacy)
+    } else if (eligible && current.kind === 'present') {
       const copied = local && input.kind === 'present' && current.text === input.text
       const value = local ? current.value : cleanCopiedSettings(current.value, personal, defaults)
       settings = copied
@@ -208,6 +223,7 @@ export async function syncClaudeProfileSettings(
     ) {
       outcome = 'unchanged'
     } else {
+      await eligible?.saveDigests(JSON.stringify(digests))
       await publishProfileFile(
         target,
         entry,

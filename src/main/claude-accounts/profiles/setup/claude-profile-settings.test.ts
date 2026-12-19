@@ -10,8 +10,8 @@ vi.mock('../claude-profile-paths', async (original) => {
   const paths = await original<typeof ProfilePaths>()
   return {
     ...paths,
-    readClaudeProfileObject: (file: string) => {
-      const result = paths.readClaudeProfileObject(file)
+    readProfileObjectAsync: async (file: string) => {
+      const result = await paths.readProfileObjectAsync(file)
       onRead.current(file)
       return result
     }

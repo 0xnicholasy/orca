@@ -1,17 +1,21 @@
 import { readdirSync, statSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { isDefinitiveAbsence } from '../../../../shared/errors/definitive-filesystem-absence'
 import { withClaudeGlobalConfigLock } from '../../../claude/configuration/claude-global-config-lock'
 import { claudeGlobalConfigCandidates } from '../../../claude/configuration/claude-folder-trust-file-async'
 import {
+  type PendingCleanup,
   publishProfileFile,
   revision,
   unsafe,
   syncProfileSurface
 } from './claude-profile-publication'
 import { CLAUDE_PROFILE_HISTORY_DIRS, mergeClaudeProfileDirectory } from './claude-profile-history'
-import { readClaudeProfileObject, resolveClaudeDefaultHome } from '../claude-profile-paths'
+import {
+  readProfileBytes,
+  readProfileObjectAsync,
+  resolveClaudeDefaultHome
+} from '../claude-profile-paths'
 import { lstatIfPresent } from './claude-profile-prompt-history'
 import {
   ClaudeProfileSurfaceError,
@@ -150,7 +154,7 @@ async function copyState(
   if (original && !original.isFile()) {
     return 'user-owned'
   }
-  const input = readClaudeProfileObject(source)
+  const input = await readProfileObjectAsync(source)
   if (input.kind === 'absent' && !original && source === primaryFile) {
     return 'absent'
   }
@@ -166,7 +170,7 @@ async function copyState(
     if (source !== legacyFile || unsafe(old, original) || eligible?.[1] !== revision(old)) {
       return 'user-owned'
     }
-    bytes = await readFile(legacy, 'utf8')
+    bytes = (await readProfileBytes(legacy)).toString()
     if (bytes !== input.text) {
       return 'user-owned'
     }
@@ -176,7 +180,7 @@ async function copyState(
   if (unsafe(entry, original)) {
     return 'user-owned'
   }
-  const current = readClaudeProfileObject(target)
+  const current = await readProfileObjectAsync(target)
   if (current.kind === 'unavailable') {
     throw new ClaudeProfileSurfaceError('unreadable', 'Profile Claude state is unreadable')
   }
@@ -203,7 +207,7 @@ async function copyState(
       if (
         !primary ||
         unsafe(primary, original) ||
-        (await readFile(target, 'utf8')) !== replacement
+        (await readProfileBytes(target)).toString() !== replacement
       ) {
         throw new ClaudeProfileSurfaceError('locked', 'Profile Claude state changed during sync')
       }
@@ -278,13 +282,12 @@ export async function provisionClaudeProfile(args: {
     })
   }
   // A failed read must not re-enable cleanup of account edits on other surfaces.
-  const cleanDirectories = new Map<string, string>()
   const syncSurface = (
     name: string,
-    sync: (eligible?: string[]) => Promise<ClaudeProfileSurfaceOutcome>
+    sync: (pending?: PendingCleanup) => Promise<ClaudeProfileSurfaceOutcome>
   ) =>
     runClaudeProfileSurface(report, name, () =>
-      syncProfileSurface(args.profileHome, name, args.firstSetup === false, cleanDirectories, sync)
+      syncProfileSurface(args.profileHome, name, args.firstSetup === false, sync)
     )
   for (const name of SETTINGS_FILES) {
     await syncSurface(name, (eligible) => {
@@ -304,6 +307,8 @@ export async function provisionClaudeProfile(args: {
     homeDir: args.userHome,
     style: platform === 'win32' ? 'win32' : 'posix'
   })
-  await syncSurface('.claude.json', (eligible) => copyState(paths, args.profileHome, eligible))
+  await syncSurface('.claude.json', (eligible) =>
+    copyState(paths, args.profileHome, eligible?.revisions)
+  )
   return report
 }

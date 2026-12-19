@@ -6,6 +6,7 @@ import {
   CLAUDE_USER_CONFIG_DIR_ENV
 } from '../../../shared/agent-accounts/claude/claude-profile-routing'
 import { isDefinitiveAbsence } from '../../../shared/errors/definitive-filesystem-absence'
+import { readNodeFileWithinLimit } from '../../../shared/file-content/node-bounded-file-reader'
 import type { ExecutionHostId } from '../../../shared/execution-host/execution-host'
 import { readEnvironmentVariable } from '../../../shared/shell/launch/environment-overlay'
 import { parseJsonWithoutByteOrderMark } from '../../../shared/text/byte-order-mark'
@@ -34,17 +35,43 @@ function isProfileObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-export function readClaudeProfileObject(file: string): ClaudeProfileRead<Record<string, unknown>> {
-  let text: string | undefined
+export const PROFILE_FILE_LIMIT = 4 * 1024 * 1024
+
+export async function readProfileBytes(file: string): Promise<Buffer> {
+  return (await readNodeFileWithinLimit(file, PROFILE_FILE_LIMIT, { regularFileOnly: true })).buffer
+}
+
+type ProfileObject = ClaudeProfileRead<Record<string, unknown>>
+
+export function parseProfileObject(text: string): ProfileObject {
   try {
-    text = readFileSync(file, 'utf8')
     const value: unknown = parseJsonWithoutByteOrderMark(text)
     if (!isProfileObject(value)) {
       throw new Error('Expected a profile JSON object')
     }
     return { kind: 'present', value, text }
   } catch (error) {
-    return isDefinitiveAbsence(error) ? { kind: 'absent' } : { kind: 'unavailable', error, text }
+    return { kind: 'unavailable', error, text }
+  }
+}
+
+function failedRead(error: unknown): ProfileObject {
+  return isDefinitiveAbsence(error) ? { kind: 'absent' } : { kind: 'unavailable', error }
+}
+
+export async function readProfileObjectAsync(file: string): Promise<ProfileObject> {
+  try {
+    return parseProfileObject((await readProfileBytes(file)).toString())
+  } catch (error) {
+    return failedRead(error)
+  }
+}
+
+export function readClaudeProfileObject(file: string): ProfileObject {
+  try {
+    return parseProfileObject(readFileSync(file, 'utf8'))
+  } catch (error) {
+    return failedRead(error)
   }
 }
 

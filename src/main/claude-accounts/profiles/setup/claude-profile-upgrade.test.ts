@@ -9,7 +9,7 @@ import fs, {
   writeFileSync
 } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { readFile, rename, stat } from 'node:fs/promises'
+import { open, rename, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -20,7 +20,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof fs.promises>()
   return {
     ...actual,
-    readFile: vi.fn(actual.readFile),
+    open: vi.fn(actual.open),
     stat: vi.fn(actual.stat),
     rename: vi.fn(actual.rename)
   }
@@ -509,12 +509,12 @@ it('restores an in-place account save through an open descriptor during the sour
   const fd = fs.openSync(target, 'r+')
   const edit = '{"apiKeyHelper":"custom"}'
   try {
-    await vi.mocked(readFile).withImplementation(
+    await vi.mocked(open).withImplementation(
       async (file, options) => {
         if (file === source && !fs.existsSync(target)) {
           writeFileSync(fd, edit)
         }
-        return fs.promises.readFile(file, options)
+        return fs.promises.open(file, options)
       },
       async () => {
         expect((await run()).warnings).toContainEqual(
@@ -526,4 +526,51 @@ it('restores an in-place account save through an open descriptor during the sour
     fs.closeSync(fd)
   }
   expect(readFileSync(target, 'utf8')).toBe(edit)
+})
+
+it('applies a new local permission removal after an interrupted digest publication', async () => {
+  const { source, target, record, run, repeat } = upgrade('settings.local.json')
+  const prior = { theme: 'light', permissions: { allow: ['Read'] } }
+  const own = { hooks: { Stop: [] } }
+  const next = { theme: 'dark' }
+  writeFileSync(record, syncDigests(prior))
+  writeFileSync(target, JSON.stringify({ ...prior, ...own }))
+  writeFileSync(source, JSON.stringify({ ...prior, ...next }))
+  await vi.mocked(rename).withImplementation(
+    async (from, to) => {
+      if (from === record) {
+        throw new Error('interrupted')
+      }
+      await fs.promises.rename(from, to)
+    },
+    async () => {
+      expect((await run()).surfaces['settings.local.json']).toBe('failed')
+    }
+  )
+  expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ ...prior, ...own, ...next })
+  expect(readFileSync(record, 'utf8')).toBe(syncDigests(prior))
+  writeFileSync(source, JSON.stringify(next))
+  expect((await run()).warnings).toEqual([])
+  expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ ...next, ...own })
+  expect(readFileSync(record, 'utf8').trim()).toBe(syncDigests(next))
+  await repeat()
+})
+
+it('defers legacy retirement until oversized managed state is repaired', async () => {
+  const { defaultHome, profileHome, run, repeat } = upgrade()
+  const legacy = join(profileHome, '.config.json')
+  const primary = join(profileHome, '.claude.json')
+  const marker = join(profileHome, '..', '.claude.json.provider-cleanup-v1')
+  for (const path of [legacy, join(defaultHome, '.config.json')]) {
+    writeFileSync(path, '{}')
+  }
+  writeFileSync(primary, '{}'.padEnd(4 * 1024 * 1024 + 1))
+  expect((await run()).surfaces['.claude.json']).toBe('failed')
+  expect(fs.existsSync(marker)).toBe(false)
+  expect(readFileSync(legacy, 'utf8')).toBe('{}')
+  writeFileSync(primary, '{}')
+  expect((await run()).warnings).toEqual([])
+  expect(fs.existsSync(legacy)).toBe(false)
+  expect(fs.existsSync(marker)).toBe(true)
+  await repeat()
 })

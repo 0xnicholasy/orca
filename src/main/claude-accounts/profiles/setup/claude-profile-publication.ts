@@ -1,15 +1,17 @@
 import { randomUUID } from 'node:crypto'
 import type { BigIntStats } from 'node:fs'
-import { link, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { link, rename, rm, writeFile } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 import { runSerializedForClaudeConfig } from '../../../claude/configuration/claude-global-config-lock'
 import { lstatIfPresent } from '../../../filesystem/merged-directory-link'
 import { linkWithoutReplacing } from '../../../filesystem/link-without-replacing'
 import {
+  isLiveForeignPublisher,
   newHeldPathOf,
   recoverStaleHeldConfigs,
   restoreHeldAgentConfigAt
 } from '../../../mcp-servers/agent-configs/agent-config-held-recovery'
+import { readProfileBytes, PROFILE_FILE_LIMIT } from '../claude-profile-paths'
 import {
   ClaudeProfileSurfaceError,
   type ClaudeProfileSurfaceOutcome
@@ -37,18 +39,32 @@ async function checkDirectory(dir: string) {
   if (!home?.isDirectory() || !parent?.isDirectory()) {
     conflict()
   }
-  return { home, parent }
+}
+
+function activePath(target: string): string {
+  return join(dirname(target), `.orca-${basename(target)}.active`)
+}
+
+function checkSize(text: string) {
+  if (Buffer.byteLength(text) > PROFILE_FILE_LIMIT) {
+    throw new ClaudeProfileSurfaceError('unreadable', 'Claude profile file too large')
+  }
+}
+
+export type PendingCleanup = {
+  revisions: string[]
+  applied?: string
+  saveDigests: (digests: string) => Promise<void>
 }
 
 export async function syncProfileSurface(
   home: string,
   name: string,
   existing: boolean,
-  clean: Map<string, string>,
-  sync: (eligible?: string[]) => Promise<ClaudeProfileSurfaceOutcome>
+  sync: (pending?: PendingCleanup) => Promise<ClaudeProfileSurfaceOutcome>
 ): Promise<ClaudeProfileSurfaceOutcome> {
   return runSerializedForClaudeConfig(home, async () => {
-    const directories = await checkDirectory(home)
+    await checkDirectory(home)
     const marker = join(dirname(home), `${name}.provider-cleanup-v1`)
     const pending = `${marker}.pending`
     const files = [join(home, name)]
@@ -57,17 +73,26 @@ export async function syncProfileSurface(
     } else {
       files.push(join(dirname(home), name.replace('.json', '-sync.json')))
     }
-    for (const file of files) {
-      const dir = dirname(file) === home ? directories.home : directories.parent
-      if (
-        (await recoverStaleHeldConfigs(file, { revision: revision(dir), clean })).liveForeignHold
-      ) {
-        conflict()
-      }
-    }
     const done = await lstatIfPresent(marker)
     if (unsafe(done)) {
       return 'user-owned'
+    }
+    for (const file of files) {
+      const active = activePath(file)
+      const journal = await lstatIfPresent(active)
+      if (!done || journal) {
+        if (
+          unsafe(journal) ||
+          (journal &&
+            isLiveForeignPublisher(Number((await readProfileBytes(active)).toString()))) ||
+          (await recoverStaleHeldConfigs(file, readProfileBytes)).liveForeignHold
+        ) {
+          conflict()
+        }
+        if (journal) {
+          await rm(active)
+        }
+      }
     }
     if (done) {
       return sync()
@@ -78,7 +103,7 @@ export async function syncProfileSurface(
       conflict()
     }
     const initial = entry
-      ? await readFile(pending, 'utf8')
+      ? (await readProfileBytes(pending)).toString()
       : existing
         ? (await Promise.all(files.map(async (file) => revision(await lstatIfPresent(file))))).join(
             '\n'
@@ -87,7 +112,24 @@ export async function syncProfileSurface(
     if (!entry) {
       await writeFile(pending, initial, { flag: 'wx', mode: 0o600 })
     }
-    const outcome = await sync(initial === 'new' ? undefined : initial.split('\n'))
+    const revisions = initial.split('\n', 3)
+    const saveDigests = async (digests: string) => {
+      const updated = [...revisions.slice(0, 2), digests].join('\n')
+      checkSize(updated)
+      const temp = `${pending}.${randomUUID()}.tmp`
+      await checkDirectory(home)
+      try {
+        await writeFile(temp, updated, { flag: 'wx', mode: 0o600 })
+        await rename(temp, pending)
+      } finally {
+        await rm(temp, { force: true })
+      }
+    }
+    const outcome = await sync(
+      initial === 'new'
+        ? undefined
+        : { revisions: revisions.slice(0, 2), applied: revisions[2], saveDigests }
+    )
     if (outcome !== 'user-owned') {
       await checkDirectory(home)
       await rename(pending, marker)
@@ -106,6 +148,7 @@ export async function publishProfileFile(
   const { path, original, text } = source
   const temp = `${target}.${randomUUID()}.tmp`
   const held = newHeldPathOf(target)
+  let active = false
   let moved = false
   let committed = false
   const check = async () => {
@@ -117,6 +160,7 @@ export async function publishProfileFile(
   await check()
   try {
     if (contents !== null) {
+      checkSize(contents)
       await writeFile(temp, contents, {
         flag: 'wx',
         mode: entry ? Number(entry.mode) & 0o777 : 0o600
@@ -135,6 +179,8 @@ export async function publishProfileFile(
     }
     let latest: BigIntStats | undefined
     if (entry) {
+      await writeFile(activePath(target), String(process.pid), { flag: 'wx', mode: 0o600 })
+      active = true
       await rename(target, held)
       moved = true
       latest = await lstatIfPresent(held)
@@ -148,11 +194,11 @@ export async function publishProfileFile(
         conflict()
       }
       await check()
-      if (text !== undefined && !Buffer.from(text).equals(await readFile(path))) {
+      if (text !== undefined && !Buffer.from(text).equals(await readProfileBytes(path))) {
         conflict()
       }
       if (
-        !Buffer.from(expected).equals(await readFile(held)) ||
+        !Buffer.from(expected).equals(await readProfileBytes(held)) ||
         revision(await lstatIfPresent(held)) !== revision(latest)
       ) {
         conflict()
@@ -168,7 +214,10 @@ export async function publishProfileFile(
   } finally {
     try {
       if (moved) {
-        await (committed ? rm(held) : restoreHeldAgentConfigAt(held, target))
+        await (committed ? rm(held) : restoreHeldAgentConfigAt(held, target, readProfileBytes))
+      }
+      if (active) {
+        await rm(activePath(target))
       }
     } finally {
       if (contents !== null) {
