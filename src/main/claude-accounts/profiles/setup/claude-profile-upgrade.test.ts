@@ -454,32 +454,35 @@ it('removes a shared local permission and keeps the account hook across launches
   await repeat()
 })
 
-it('keeps a later account edit when publication of the shared digest failed', async () => {
-  const { source, target, record, run, repeat } = upgrade()
-  const prior = { theme: 'light' }
-  const next = { theme: 'dark' }
-  writeFileSync(record, syncDigests(prior))
-  writeFileSync(target, JSON.stringify(prior))
-  writeFileSync(source, JSON.stringify(next))
-  await vi.mocked(rename).withImplementation(
-    async (from, to) => {
-      if (from === record) {
-        throw new Error('interrupted')
+it.each(['light', 'dark'])(
+  'keeps a later account edit after a failed record write from %s',
+  async (theme) => {
+    const { source, target, record, run, repeat } = upgrade()
+    const prior = { theme: 'light' }
+    const next = { theme: 'dark' }
+    writeFileSync(record, syncDigests(prior))
+    writeFileSync(target, JSON.stringify({ theme }))
+    writeFileSync(source, JSON.stringify(next))
+    await vi.mocked(rename).withImplementation(
+      async (from, to) => {
+        if (from === record) {
+          throw new Error('interrupted')
+        }
+        await fs.promises.rename(from, to)
+      },
+      async () => {
+        expect((await run()).surfaces['settings.json']).toBe('failed')
       }
-      await fs.promises.rename(from, to)
-    },
-    async () => {
-      expect((await run()).surfaces['settings.json']).toBe('failed')
-    }
-  )
-  expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual(next)
-  expect(readFileSync(record, 'utf8')).toBe(syncDigests(prior))
-  writeFileSync(target, '{"theme":"custom"}')
-  expect((await run()).warnings).toEqual([])
-  expect(readFileSync(target, 'utf8')).toBe('{"theme":"custom"}')
-  expect(readFileSync(record, 'utf8').trim()).toBe(syncDigests(next))
-  await repeat()
-})
+    )
+    expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual(next)
+    expect(readFileSync(record, 'utf8')).toBe(syncDigests(prior))
+    writeFileSync(target, '{"theme":"custom"}')
+    expect((await run()).warnings).toEqual([])
+    expect(readFileSync(target, 'utf8')).toBe('{"theme":"custom"}')
+    expect(readFileSync(record, 'utf8').trim()).toBe(syncDigests(next))
+    await repeat()
+  }
+)
 
 it('keeps legacy state when the unchanged primary disappears at lock entry', async () => {
   const { defaultHome, profileHome, run } = upgrade()
@@ -536,20 +539,23 @@ it('applies a new local permission removal after an interrupted digest publicati
   writeFileSync(record, syncDigests(prior))
   writeFileSync(target, JSON.stringify({ ...prior, ...own }))
   writeFileSync(source, JSON.stringify({ ...prior, ...next }))
-  await vi.mocked(rename).withImplementation(
-    async (from, to) => {
-      if (from === record) {
-        throw new Error('interrupted')
+  const failRename = (file: string) =>
+    vi.mocked(rename).withImplementation(
+      async (from, to) => {
+        if (from === file) {
+          throw new Error('interrupted')
+        }
+        await fs.promises.rename(from, to)
+      },
+      async () => {
+        expect((await run()).surfaces['settings.local.json']).toBe('failed')
       }
-      await fs.promises.rename(from, to)
-    },
-    async () => {
-      expect((await run()).surfaces['settings.local.json']).toBe('failed')
-    }
-  )
+    )
+  await failRename(record)
   expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ ...prior, ...own, ...next })
   expect(readFileSync(record, 'utf8')).toBe(syncDigests(prior))
   writeFileSync(source, JSON.stringify(next))
+  await failRename(target)
   expect((await run()).warnings).toEqual([])
   expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ ...next, ...own })
   expect(readFileSync(record, 'utf8').trim()).toBe(syncDigests(next))
@@ -573,4 +579,40 @@ it('defers legacy retirement until oversized managed state is repaired', async (
   expect(fs.existsSync(legacy)).toBe(false)
   expect(fs.existsSync(marker)).toBe(true)
   await repeat()
+})
+
+it('recovers an account hold left before active journals were introduced', async () => {
+  const { profileHome, target, source, run, repeat } = upgrade()
+  const marker = join(profileHome, '..', 'settings.json.provider-cleanup-v1')
+  const held = `${target}.orca-publishing.0.stale`
+  writeFileSync(marker, 'new')
+  writeFileSync(held, '{"apiKeyHelper":"own"}')
+  writeFileSync(source, '{"theme":"dark"}')
+  expect((await run()).warnings).toEqual([])
+  expect(fs.existsSync(held)).toBe(false)
+  expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ apiKeyHelper: 'own', theme: 'dark' })
+  expect(readFileSync(marker, 'utf8')).toBe('v2')
+  await repeat()
+})
+
+it('restores an oversized concurrent save at the account path before retry', async () => {
+  const { source, target, run } = upgrade()
+  const edit = '{"theme":"custom"}'.padEnd(4 * 1024 * 1024 + 1)
+  const copied = '{"apiKeyHelper":"old"}'
+  writeFileSync(source, copied)
+  writeFileSync(target, copied)
+  await vi.mocked(rename).withImplementation(
+    async (from, to) => {
+      if (from === target) {
+        writeFileSync(target, edit)
+      }
+      await fs.promises.rename(from, to)
+    },
+    async () => {
+      expect((await run()).surfaces['settings.json']).toBe('failed')
+    }
+  )
+  expect(readFileSync(target, 'utf8')).toBe(edit)
+  expect((await run()).surfaces['settings.json']).toBe('failed')
+  expect(readFileSync(target, 'utf8')).toBe(edit)
 })

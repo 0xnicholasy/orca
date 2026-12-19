@@ -77,10 +77,21 @@ export async function syncProfileSurface(
     if (unsafe(done)) {
       return 'user-owned'
     }
+    const writeState = async (file: string, contents: string) => {
+      const temp = `${file}.${randomUUID()}.tmp`
+      await checkDirectory(home)
+      try {
+        await writeFile(temp, contents, { flag: 'wx', mode: 0o600 })
+        await rename(temp, file)
+      } finally {
+        await rm(temp, { force: true })
+      }
+    }
+    const completed = done?.size === 2n && (await readProfileBytes(marker)).toString() === 'v2'
     for (const file of files) {
       const active = activePath(file)
       const journal = await lstatIfPresent(active)
-      if (!done || journal) {
+      if (!completed || journal) {
         if (
           unsafe(journal) ||
           (journal &&
@@ -95,6 +106,9 @@ export async function syncProfileSurface(
       }
     }
     if (done) {
+      if (!completed) {
+        await writeState(marker, 'v2')
+      }
       return sync()
     }
     // Bind retries to the account revisions seen before the first attempt, even on read failure.
@@ -116,14 +130,7 @@ export async function syncProfileSurface(
     const saveDigests = async (digests: string) => {
       const updated = [...revisions.slice(0, 2), digests].join('\n')
       checkSize(updated)
-      const temp = `${pending}.${randomUUID()}.tmp`
-      await checkDirectory(home)
-      try {
-        await writeFile(temp, updated, { flag: 'wx', mode: 0o600 })
-        await rename(temp, pending)
-      } finally {
-        await rm(temp, { force: true })
-      }
+      await writeState(pending, updated)
     }
     const outcome = await sync(
       initial === 'new'
@@ -131,8 +138,8 @@ export async function syncProfileSurface(
         : { revisions: revisions.slice(0, 2), applied: revisions[2], saveDigests }
     )
     if (outcome !== 'user-owned') {
-      await checkDirectory(home)
-      await rename(pending, marker)
+      await writeState(marker, 'v2')
+      await rm(pending)
     }
     return outcome
   })

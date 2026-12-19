@@ -1,7 +1,7 @@
 // Per-publish held file naming and crash recovery for agent config edits, ensuring concurrent
 // Orca processes never clobber each other's in-flight hold.
 import { createHash, randomUUID } from 'node:crypto'
-import { readdir, readFile, rm } from 'node:fs/promises'
+import { lstat, readdir, readFile, rm } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { isDefinitiveAbsence } from '../../../shared/errors/definitive-filesystem-absence'
 import { errnoCodeOrUnknown } from '../../../shared/errors/errno-code'
@@ -37,6 +37,10 @@ export async function restoreHeldAgentConfigAt(
 ): Promise<boolean> {
   let bytes: Buffer
   try {
+    if ((await lstat(held)).isFile() && (await linkWithoutReplacing(held, target))) {
+      await rm(held, { force: true })
+      return true
+    }
     bytes = await (read ?? readFile)(held)
   } catch (error) {
     if (isDefinitiveAbsence(error)) {

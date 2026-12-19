@@ -223,7 +223,6 @@ export async function syncClaudeProfileSettings(
     ) {
       outcome = 'unchanged'
     } else {
-      await eligible?.saveDigests(JSON.stringify(digests))
       await publishProfileFile(
         target,
         entry,
@@ -233,6 +232,7 @@ export async function syncClaudeProfileSettings(
       )
       outcome = 'synced'
     }
+    await eligible?.saveDigests(JSON.stringify(digests))
   }
   if (!outcome) {
     throw new ClaudeProfileSurfaceError('locked', 'Profile Claude settings kept changing')
