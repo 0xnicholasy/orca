@@ -183,21 +183,20 @@ export async function syncClaudeProfileSettings(
     }
     let settings: Record<string, unknown>
     let remove = false
+    if (eligible && eligible[0] !== revision(entry)) {
+      // A retry must not replay an old digest over a later account save.
+      outcome = 'unchanged'
+      break
+    }
     if (eligible && current.kind === 'present') {
-      const migrate = eligible[0] === revision(entry)
-      if (local) {
-        const copied = migrate && input.kind === 'present' && current.text === input.text
-        settings = copied ? defaults : current.value
-        remove = copied && !Object.keys(defaults).length
-      } else {
-        const value = migrate
-          ? cleanCopiedSettings(current.value, personal, defaults)
-          : current.value
-        settings =
-          lastSync.kind === 'present'
-            ? mergeSettings(defaults, digests, { ...current, value }, lastSync, legacy)
-            : value
-      }
+      const copied = local && input.kind === 'present' && current.text === input.text
+      const value = local ? current.value : cleanCopiedSettings(current.value, personal, defaults)
+      settings = copied
+        ? defaults
+        : lastSync.kind === 'present'
+          ? mergeSettings(defaults, digests, { ...current, value }, lastSync, legacy)
+          : value
+      remove = copied && !Object.keys(defaults).length
     } else {
       settings = mergeSettings(defaults, digests, current, lastSync, legacy)
     }

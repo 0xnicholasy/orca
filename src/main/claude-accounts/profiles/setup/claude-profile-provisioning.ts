@@ -193,16 +193,20 @@ async function copyState(
     return 'unchanged'
   }
   const result = await withClaudeGlobalConfigLock(target, async () => {
+    const before = current.kind === 'present' ? current.text : null
+    const replacement = changed ? `${JSON.stringify(config, null, 2)}\n` : before
     if (changed) {
-      await publishProfileFile(
-        target,
-        entry,
-        current.kind === 'present' ? current.text : null,
-        `${JSON.stringify(config, null, 2)}\n`,
-        personal
-      )
+      await publishProfileFile(target, entry, before, replacement, personal)
     }
     if (old) {
+      const primary = await inspectFile(target)
+      if (
+        !primary ||
+        unsafe(primary, original) ||
+        (await readFile(target, 'utf8')) !== replacement
+      ) {
+        throw new ClaudeProfileSurfaceError('locked', 'Profile Claude state changed during sync')
+      }
       await publishProfileFile(legacy, old, bytes, null, personal)
     }
     return entry ? ('merged' as const) : ('synced' as const)
@@ -274,12 +278,13 @@ export async function provisionClaudeProfile(args: {
     })
   }
   // A failed read must not re-enable cleanup of account edits on other surfaces.
+  const cleanDirectories = new Map<string, string>()
   const syncSurface = (
     name: string,
     sync: (eligible?: string[]) => Promise<ClaudeProfileSurfaceOutcome>
   ) =>
     runClaudeProfileSurface(report, name, () =>
-      syncProfileSurface(args.profileHome, name, args.firstSetup === false, sync)
+      syncProfileSurface(args.profileHome, name, args.firstSetup === false, cleanDirectories, sync)
     )
   for (const name of SETTINGS_FILES) {
     await syncSurface(name, (eligible) => {

@@ -32,23 +32,23 @@ function conflict(): never {
   throw new ClaudeProfileSurfaceError('locked', 'Claude profile changed during sync')
 }
 
-async function checkDirectory(dir: string): Promise<void> {
-  if (
-    !(await lstatIfPresent(dir))?.isDirectory() ||
-    !(await lstatIfPresent(dirname(dir)))?.isDirectory()
-  ) {
+async function checkDirectory(dir: string) {
+  const [home, parent] = await Promise.all([lstatIfPresent(dir), lstatIfPresent(dirname(dir))])
+  if (!home?.isDirectory() || !parent?.isDirectory()) {
     conflict()
   }
+  return { home, parent }
 }
 
 export async function syncProfileSurface(
   home: string,
   name: string,
   existing: boolean,
+  clean: Map<string, string>,
   sync: (eligible?: string[]) => Promise<ClaudeProfileSurfaceOutcome>
 ): Promise<ClaudeProfileSurfaceOutcome> {
   return runSerializedForClaudeConfig(home, async () => {
-    await checkDirectory(home)
+    const directories = await checkDirectory(home)
     const marker = join(dirname(home), `${name}.provider-cleanup-v1`)
     const pending = `${marker}.pending`
     const files = [join(home, name)]
@@ -58,7 +58,10 @@ export async function syncProfileSurface(
       files.push(join(dirname(home), name.replace('.json', '-sync.json')))
     }
     for (const file of files) {
-      if ((await recoverStaleHeldConfigs(file)).liveForeignHold) {
+      const dir = dirname(file) === home ? directories.home : directories.parent
+      if (
+        (await recoverStaleHeldConfigs(file, { revision: revision(dir), clean })).liveForeignHold
+      ) {
         conflict()
       }
     }
@@ -130,17 +133,17 @@ export async function publishProfileFile(
     if (unsafe(current, original) || revision(current) !== revision(entry)) {
       conflict()
     }
+    let latest: BigIntStats | undefined
     if (entry) {
       await rename(target, held)
       moved = true
-      const latest = await lstatIfPresent(held)
+      latest = await lstatIfPresent(held)
       if (
         !latest ||
         unsafe(latest, original) ||
         latest.dev !== entry.dev ||
         latest.ino !== entry.ino ||
-        expected === null ||
-        !Buffer.from(expected).equals(await readFile(held))
+        expected === null
       ) {
         conflict()
       }
@@ -148,8 +151,17 @@ export async function publishProfileFile(
       if (text !== undefined && !Buffer.from(text).equals(await readFile(path))) {
         conflict()
       }
+      if (
+        !Buffer.from(expected).equals(await readFile(held)) ||
+        revision(await lstatIfPresent(held)) !== revision(latest)
+      ) {
+        conflict()
+      }
     }
     if (contents !== null && !(await linkWithoutReplacing(temp, target))) {
+      conflict()
+    }
+    if (latest && revision(await lstatIfPresent(held)) !== revision(latest)) {
       conflict()
     }
     committed = true
