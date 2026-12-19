@@ -61,7 +61,6 @@ export async function sendUsageLimitContinue(args: {
   id: string
   cut: UsageLimitContinueSendCut
   selected?: () => boolean
-  worker?: () => Promise<boolean>
   switched?: boolean
   onAccepted?: () => void
   onTerminalFailure?: (reason: 'superseded' | 'failed') => Promise<void> | void
@@ -113,7 +112,6 @@ export async function sendUsageLimitContinue(args: {
           attemptIdentity(current) !== attemptIdentity(cut) ||
           !eligible(id, current) ||
           (await holds.moveBlocked(id, current)) ||
-          (args.worker && (await args.worker())) ||
           !holds.bindingHolds(id, deps.host, binding) ||
           !ready(current)
         ) {
