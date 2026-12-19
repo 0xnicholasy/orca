@@ -1,3 +1,4 @@
+import type { SelectedAccountChats } from './structured-agent-session-usage-limit-selected'
 import {
   cutRefForMovedCheck,
   followMove
@@ -170,6 +171,7 @@ export async function runUsageLimitContinueSweep(args: {
   cold: UsageLimitColdCuts
   attempts: Map<string, Attempt>
   restarts: Map<string, Restart>
+  selected?: SelectedAccountChats
   candidates: Iterable<string>
   scopedIds?: ReadonlySet<string>
   onSwept?: (id: string) => void
@@ -180,21 +182,9 @@ export async function runUsageLimitContinueSweep(args: {
   eligible: (id: string, cut: HostUsageLimitCut) => cut is Cut
   publishScheduled: () => Promise<void>
 }): Promise<'moved' | 'stale' | undefined> {
-  const {
-    deps,
-    holds,
-    cold,
-    attempts,
-    restarts,
-    candidates,
-    scopedIds,
-    activeCut,
-    noteLimitReached,
-    noteLimitedCut,
-    continuable,
-    eligible,
-    publishScheduled
-  } = args
+  const { deps, holds, cold, attempts, restarts, candidates, scopedIds } = args
+  const { activeCut, noteLimitReached, noteLimitedCut, continuable, eligible, publishScheduled } =
+    args
   holds.beginPass(deps.now())
   let stale = false
   const attributionCurrent = (id: string) => {
@@ -207,7 +197,7 @@ export async function runUsageLimitContinueSweep(args: {
     attributionCurrent,
     scopedIds
   )
-  const due: { id: string; cut: Cut; at: number }[] = []
+  const due: { id: string; cut: Cut; at: number; send?: () => Promise<void> }[] = []
   for (const id of candidates) {
     if (!deps.sessions.has(id) && !cold.has(id)) {
       continue
@@ -262,6 +252,11 @@ export async function runUsageLimitContinueSweep(args: {
           })
         }
       }
+    }
+    const selected = args.selected?.take(id, cut)
+    if (selected) {
+      due.push(selected)
+      continue
     }
     const canTry = cut && continuable(id, cut) && !attempt?.unconfirmed && (attempt?.count ?? 0) < 5
     if (canTry) {
