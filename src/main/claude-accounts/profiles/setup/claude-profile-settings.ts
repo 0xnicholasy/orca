@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { basename, dirname } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { lstatIfPresent as inspectFile } from '../../../filesystem/merged-directory-link'
@@ -123,6 +124,28 @@ function mergeSettings(
   return settings
 }
 
+function targetHash(text: string | null): string | null {
+  return text === null ? null : createHash('sha256').update(text).digest('hex')
+}
+
+function pendingBaseline(pending: PendingCleanup, preTargetRevision: string, hash: string | null) {
+  if (pending.planned) {
+    const plan = parseProfileObject(pending.planned)
+    if (
+      plan.kind !== 'present' ||
+      !isPlainRecord(plan.value.digests) ||
+      typeof plan.value.preTargetRevision !== 'string' ||
+      !(plan.value.targetHash === null || typeof plan.value.targetHash === 'string')
+    ) {
+      throw new ClaudeProfileSurfaceError('unreadable', 'Pending settings plan is unreadable')
+    }
+    if (plan.value.targetHash === hash || plan.value.preTargetRevision !== preTargetRevision) {
+      return { kind: 'present' as const, value: plan.value.digests, text: pending.planned }
+    }
+  }
+  return pending.applied ? parseProfileObject(pending.applied) : { kind: 'absent' as const }
+}
+
 /**
  * Apply each top-level key the default home changed since the last sync, and keep the rest of
  * the profile copy so settings Claude saves there itself, like `/model`, survive the next launch.
@@ -190,14 +213,22 @@ export async function syncClaudeProfileSettings(
     ) {
       return 'unchanged'
     }
+    const expected = current.kind === 'absent' ? null : (current.text ?? null)
+    const hash = eligible ? targetHash(expected) : null
+    // Restoring a held file changes ctime, even when its identity and contents are intact.
+    const preTargetRevision = entry
+      ? `${entry.dev}:${entry.ino}:${entry.mtimeNs}:${hash}`
+      : 'absent'
+    const baseline =
+      eligible && (eligible.planned || eligible.applied)
+        ? pendingBaseline(eligible, preTargetRevision, hash)
+        : lastSync
+    if (baseline.kind === 'unavailable') {
+      throw new ClaudeProfileSurfaceError('unreadable', 'Pending settings record is unreadable')
+    }
     let settings: Record<string, unknown>
     let remove = false
     if (eligible && eligible.revisions[0] !== revision(entry)) {
-      // A published target can be ahead of its record. Only replay subsequent personal changes.
-      const baseline = eligible.applied ? parseProfileObject(eligible.applied) : lastSync
-      if (baseline.kind === 'unavailable') {
-        throw new ClaudeProfileSurfaceError('unreadable', 'Pending settings record is unreadable')
-      }
       if (baseline.kind !== 'present') {
         outcome = 'unchanged'
         break
@@ -208,12 +239,12 @@ export async function syncClaudeProfileSettings(
       const value = local ? current.value : cleanCopiedSettings(current.value, personal, defaults)
       settings = copied
         ? defaults
-        : lastSync.kind === 'present'
-          ? mergeSettings(defaults, digests, { ...current, value }, lastSync, legacy)
+        : baseline.kind === 'present'
+          ? mergeSettings(defaults, digests, { ...current, value }, baseline, legacy)
           : value
       remove = copied && !Object.keys(defaults).length
     } else {
-      settings = mergeSettings(defaults, digests, current, lastSync, legacy)
+      settings = mergeSettings(defaults, digests, current, baseline, legacy)
     }
     if (
       !remove &&
@@ -221,18 +252,18 @@ export async function syncClaudeProfileSettings(
         ? isDeepStrictEqual(settings, current.value)
         : current.kind === 'absent' && input.kind === 'absent')
     ) {
+      await eligible?.saveDigests(digests)
       outcome = 'unchanged'
     } else {
-      await publishProfileFile(
-        target,
-        entry,
-        current.kind === 'absent' ? null : (current.text ?? null),
-        remove ? null : `${JSON.stringify(settings, null, 2)}\n`,
-        snapshot
-      )
+      const contents = remove ? null : `${JSON.stringify(settings, null, 2)}\n`
+      await eligible?.saveDigests(baseline.kind === 'present' ? baseline.value : null, {
+        targetHash: targetHash(contents),
+        preTargetRevision,
+        digests
+      })
+      await publishProfileFile(target, entry, expected, contents, snapshot)
       outcome = 'synced'
     }
-    await eligible?.saveDigests(JSON.stringify(digests))
   }
   if (!outcome) {
     throw new ClaudeProfileSurfaceError('locked', 'Profile Claude settings kept changing')

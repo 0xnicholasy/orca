@@ -531,36 +531,71 @@ it('restores an in-place account save through an open descriptor during the sour
   expect(readFileSync(target, 'utf8')).toBe(edit)
 })
 
-it('applies a new local permission removal after an interrupted digest publication', async () => {
-  const { source, target, record, run, repeat } = upgrade('settings.local.json')
-  const prior = { theme: 'light', permissions: { allow: ['Read'] } }
-  const own = { hooks: { Stop: [] } }
+it('leaves settings untouched when staging the pending baseline fails', async () => {
+  const { source, target, record, run, repeat } = upgrade()
+  const prior = { theme: 'light' }
   const next = { theme: 'dark' }
   writeFileSync(record, syncDigests(prior))
-  writeFileSync(target, JSON.stringify({ ...prior, ...own }))
-  writeFileSync(source, JSON.stringify({ ...prior, ...next }))
-  const failRename = (file: string) =>
-    vi.mocked(rename).withImplementation(
-      async (from, to) => {
-        if (from === file) {
-          throw new Error('interrupted')
-        }
-        await fs.promises.rename(from, to)
-      },
-      async () => {
-        expect((await run()).surfaces['settings.local.json']).toBe('failed')
-      }
-    )
-  await failRename(record)
-  expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ ...prior, ...own, ...next })
-  expect(readFileSync(record, 'utf8')).toBe(syncDigests(prior))
+  writeFileSync(target, JSON.stringify(prior))
   writeFileSync(source, JSON.stringify(next))
-  await failRename(target)
+  const before = fs.statSync(target, { bigint: true })
+  await vi.mocked(rename).withImplementation(
+    async (from, to) => {
+      if (String(to).endsWith('settings.json.provider-cleanup-v1.pending')) {
+        throw Object.assign(new Error('interrupted'), { code: 'EIO' })
+      }
+      await fs.promises.rename(from, to)
+    },
+    async () => {
+      expect((await run()).surfaces['settings.json']).toBe('failed')
+    }
+  )
+  expect(fs.statSync(target, { bigint: true }).ctimeNs).toBe(before.ctimeNs)
+  expect(readFileSync(target, 'utf8')).toBe(JSON.stringify(prior))
+  expect(readFileSync(record, 'utf8')).toBe(syncDigests(prior))
   expect((await run()).warnings).toEqual([])
-  expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ ...next, ...own })
+  expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual(next)
   expect(readFileSync(record, 'utf8').trim()).toBe(syncDigests(next))
   await repeat()
 })
+
+it.each(['record', 'record then target'])(
+  'removes newly shared Read after failed %s rename',
+  async (failure) => {
+    const { source, target, record, run, repeat } = upgrade('settings.local.json')
+    const prior = { theme: 'light' }
+    const shared = { theme: 'dark', permissions: { allow: ['Read'] } }
+    const own = { hooks: { Stop: [] } }
+    const next = { theme: 'dark' }
+    writeFileSync(record, syncDigests(prior))
+    writeFileSync(target, JSON.stringify({ ...prior, ...own }))
+    writeFileSync(source, JSON.stringify(shared))
+    const failRename = (file: string) =>
+      vi.mocked(rename).withImplementation(
+        async (from, to) => {
+          if (from === file) {
+            throw new Error('interrupted')
+          }
+          await fs.promises.rename(from, to)
+        },
+        async () => {
+          expect((await run()).surfaces['settings.local.json']).toBe('failed')
+        }
+      )
+    await failRename(record)
+    expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ ...shared, ...own })
+    expect(readFileSync(record, 'utf8')).toBe(syncDigests(prior))
+    writeFileSync(source, JSON.stringify(next))
+    if (failure === 'record then target') {
+      await failRename(target)
+      expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ ...shared, ...own })
+    }
+    expect((await run()).warnings).toEqual([])
+    expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ ...next, ...own })
+    expect(readFileSync(record, 'utf8').trim()).toBe(syncDigests(next))
+    await repeat()
+  }
+)
 
 it('defers legacy retirement until oversized managed state is repaired', async () => {
   const { defaultHome, profileHome, run, repeat } = upgrade()

@@ -51,10 +51,17 @@ function checkSize(text: string) {
   }
 }
 
+type SettingsPlan = {
+  targetHash: string | null
+  preTargetRevision: string
+  digests: Record<string, string>
+}
+
 export type PendingCleanup = {
   revisions: string[]
   applied?: string
-  saveDigests: (digests: string) => Promise<void>
+  planned?: string
+  saveDigests: (applied: Record<string, unknown> | null, planned?: SettingsPlan) => Promise<void>
 }
 
 export async function syncProfileSurface(
@@ -126,16 +133,19 @@ export async function syncProfileSurface(
     if (!entry) {
       await writeFile(pending, initial, { flag: 'wx', mode: 0o600 })
     }
-    const revisions = initial.split('\n', 3)
-    const saveDigests = async (digests: string) => {
-      const updated = [...revisions.slice(0, 2), digests].join('\n')
+    const [target, record, applied, planned] = initial.split('\n', 4)
+    const revisions = [target, record]
+    const saveDigests: PendingCleanup['saveDigests'] = async (baseline, plan) => {
+      const lines = [...revisions, baseline ? JSON.stringify(baseline) : '']
+      if (plan) {
+        lines.push(JSON.stringify(plan))
+      }
+      const updated = lines.join('\n')
       checkSize(updated)
       await writeState(pending, updated)
     }
     const outcome = await sync(
-      initial === 'new'
-        ? undefined
-        : { revisions: revisions.slice(0, 2), applied: revisions[2], saveDigests }
+      initial === 'new' ? undefined : { revisions, applied, planned, saveDigests }
     )
     if (outcome !== 'user-owned') {
       await writeState(marker, 'v2')
