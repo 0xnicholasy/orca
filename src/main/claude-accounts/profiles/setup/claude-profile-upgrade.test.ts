@@ -559,8 +559,8 @@ it('leaves settings untouched when staging the pending baseline fails', async ()
   await repeat()
 })
 
-it.each(['record', 'record then target'])(
-  'removes newly shared Read after failed %s rename',
+it.each(['record', 'record then target', 'touch', 'edit', 'edit after failed rollback'])(
+  'removes newly shared Read on retry after rename failure (%s)',
   async (failure) => {
     const { source, target, record, run, repeat } = upgrade('settings.local.json')
     const prior = { theme: 'light' }
@@ -570,10 +570,19 @@ it.each(['record', 'record then target'])(
     writeFileSync(record, syncDigests(prior))
     writeFileSync(target, JSON.stringify({ ...prior, ...own }))
     writeFileSync(source, JSON.stringify(shared))
+    let rejected = false
     const failRename = (file: string) =>
       vi.mocked(rename).withImplementation(
         async (from, to) => {
+          if (
+            rejected &&
+            failure === 'edit after failed rollback' &&
+            String(to).endsWith('.pending')
+          ) {
+            throw new Error('rollback interrupted')
+          }
           if (from === file) {
+            rejected = file === target
             throw new Error('interrupted')
           }
           await fs.promises.rename(from, to)
@@ -586,12 +595,25 @@ it.each(['record', 'record then target'])(
     expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ ...shared, ...own })
     expect(readFileSync(record, 'utf8')).toBe(syncDigests(prior))
     writeFileSync(source, JSON.stringify(next))
-    if (failure === 'record then target') {
+    const edit = failure.startsWith('edit')
+    if (failure !== 'record') {
       await failRename(target)
+      const pending = join(target, '..', '..', 'settings.local.json.provider-cleanup-v1.pending')
+      const [, , applied, planned] = readFileSync(pending, 'utf8').split('\n')
+      expect(applied).toBe(syncDigests(shared))
+      expect(Boolean(planned)).toBe(failure === 'edit after failed rollback')
       expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ ...shared, ...own })
+      if (edit) {
+        writeFileSync(target, JSON.stringify({ ...shared, ...own, theme: 'custom' }))
+      } else if (failure === 'touch') {
+        fs.utimesSync(target, 1, 1)
+      }
     }
     expect((await run()).warnings).toEqual([])
-    expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ ...next, ...own })
+    expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({
+      theme: edit ? 'custom' : 'dark',
+      ...own
+    })
     expect(readFileSync(record, 'utf8').trim()).toBe(syncDigests(next))
     await repeat()
   }

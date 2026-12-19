@@ -53,7 +53,7 @@ function checkSize(text: string) {
 
 type SettingsPlan = {
   targetHash: string | null
-  preTargetRevision: string
+  preTargetHash: string | null
   digests: Record<string, string>
 }
 
@@ -160,7 +160,8 @@ export async function publishProfileFile(
   entry: BigIntStats | undefined,
   expected: string | null,
   contents: string | null,
-  source: { path: string; original: BigIntStats | undefined; text: string | undefined }
+  source: { path: string; original: BigIntStats | undefined; text: string | undefined },
+  onFailure?: () => Promise<void>
 ): Promise<void> {
   const { path, original, text } = source
   const temp = `${target}.${randomUUID()}.tmp`
@@ -174,8 +175,9 @@ export async function publishProfileFile(
       conflict()
     }
   }
-  await check()
+  let installed = false
   try {
+    await check()
     if (contents !== null) {
       checkSize(contents)
       await writeFile(temp, contents, {
@@ -224,10 +226,16 @@ export async function publishProfileFile(
     if (contents !== null && !(await linkWithoutReplacing(temp, target))) {
       conflict()
     }
+    installed = contents !== null
     if (latest && revision(await lstatIfPresent(held)) !== revision(latest)) {
       conflict()
     }
     committed = true
+  } catch (error) {
+    if (!installed) {
+      await onFailure?.().catch(() => undefined)
+    }
+    throw error
   } finally {
     try {
       if (moved) {

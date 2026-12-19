@@ -128,22 +128,46 @@ function targetHash(text: string | null): string | null {
   return text === null ? null : createHash('sha256').update(text).digest('hex')
 }
 
-function pendingBaseline(pending: PendingCleanup, preTargetRevision: string, hash: string | null) {
-  if (pending.planned) {
-    const plan = parseProfileObject(pending.planned)
-    if (
-      plan.kind !== 'present' ||
-      !isPlainRecord(plan.value.digests) ||
-      typeof plan.value.preTargetRevision !== 'string' ||
-      !(plan.value.targetHash === null || typeof plan.value.targetHash === 'string')
-    ) {
-      throw new ClaudeProfileSurfaceError('unreadable', 'Pending settings plan is unreadable')
+function pendingBaseline(
+  pending: PendingCleanup,
+  current: ClaudeProfileRead<Record<string, unknown>>,
+  hash: string | null
+) {
+  const applied = pending.applied
+    ? parseProfileObject(pending.applied)
+    : { kind: 'absent' as const }
+  if (!pending.planned) {
+    return applied
+  }
+  const plan = parseProfileObject(pending.planned)
+  if (
+    plan.kind !== 'present' ||
+    !isPlainRecord(plan.value.digests) ||
+    !(plan.value.preTargetHash === null || typeof plan.value.preTargetHash === 'string') ||
+    !(plan.value.targetHash === null || typeof plan.value.targetHash === 'string')
+  ) {
+    throw new ClaudeProfileSurfaceError('unreadable', 'Pending settings plan is unreadable')
+  }
+  const value = plan.value.digests
+  if (plan.value.targetHash !== hash) {
+    if (plan.value.preTargetHash === hash || applied.kind === 'unavailable') {
+      return applied
     }
-    if (plan.value.targetHash === hash || plan.value.preTargetRevision !== preTargetRevision) {
-      return { kind: 'present' as const, value: plan.value.digests, text: pending.planned }
+    // An intervening save only proves a change for the keys it actually changed.
+    const prior = applied.kind === 'present' ? applied.value : {}
+    const actual: Record<string, string> =
+      current.kind === 'present' ? digestSettings(current.value) : {}
+    for (const key of new Set([...Object.keys(prior), ...Object.keys(value)])) {
+      if (actual[key] === prior[key]) {
+        if (Object.hasOwn(prior, key)) {
+          value[key] = prior[key]
+        } else {
+          delete value[key]
+        }
+      }
     }
   }
-  return pending.applied ? parseProfileObject(pending.applied) : { kind: 'absent' as const }
+  return { kind: 'present' as const, value, text: pending.planned }
 }
 
 /**
@@ -215,13 +239,9 @@ export async function syncClaudeProfileSettings(
     }
     const expected = current.kind === 'absent' ? null : (current.text ?? null)
     const hash = eligible ? targetHash(expected) : null
-    // Restoring a held file changes ctime, even when its identity and contents are intact.
-    const preTargetRevision = entry
-      ? `${entry.dev}:${entry.ino}:${entry.mtimeNs}:${hash}`
-      : 'absent'
     const baseline =
       eligible && (eligible.planned || eligible.applied)
-        ? pendingBaseline(eligible, preTargetRevision, hash)
+        ? pendingBaseline(eligible, current, hash)
         : lastSync
     if (baseline.kind === 'unavailable') {
       throw new ClaudeProfileSurfaceError('unreadable', 'Pending settings record is unreadable')
@@ -256,12 +276,20 @@ export async function syncClaudeProfileSettings(
       outcome = 'unchanged'
     } else {
       const contents = remove ? null : `${JSON.stringify(settings, null, 2)}\n`
-      await eligible?.saveDigests(baseline.kind === 'present' ? baseline.value : null, {
+      const applied = baseline.kind === 'present' ? baseline.value : null
+      await eligible?.saveDigests(applied, {
         targetHash: targetHash(contents),
-        preTargetRevision,
+        preTargetHash: hash,
         digests
       })
-      await publishProfileFile(target, entry, expected, contents, snapshot)
+      await publishProfileFile(
+        target,
+        entry,
+        expected,
+        contents,
+        snapshot,
+        eligible && (() => eligible.saveDigests(applied))
+      )
       outcome = 'synced'
     }
   }
