@@ -1,18 +1,10 @@
 import { createHash } from 'node:crypto'
-import { readFile, unlink, rename } from 'node:fs/promises'
+import { readdir, stat } from 'node:fs/promises'
+import { dirname } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { parseJsonWithoutByteOrderMark } from '../../../../shared/text/byte-order-mark'
-import {
-  newHeldPathOf,
-  recoverStaleHeldConfigs,
-  restoreHeldAgentConfigAt
-} from '../../../mcp-servers/agent-configs/agent-config-held-recovery'
+import { errnoCodeOrUnknown } from '../../../../shared/errors/errno-code'
 import { lstatIfPresent } from '../../../filesystem/merged-directory-link'
-import {
-  isPrivateSetting,
-  privateClaudeEnv,
-  selectSharedSettings
-} from './claude-profile-private-settings'
+import { isPrivateSetting, privateClaudeEnv } from './claude-profile-private-settings'
 
 type Settings = Record<string, unknown>
 
@@ -41,21 +33,21 @@ function cleanServers(current: Settings, personal: Settings, shared: Settings): 
 export function cleanCopiedSettings(
   current: Settings,
   personal: Settings,
-  shared: Settings,
-  last: Settings = {}
+  shared: Settings
 ): Settings {
   const result = { ...current }
   for (const [key, value] of Object.entries(current)) {
-    const copied =
-      (Object.hasOwn(personal, key) && isDeepStrictEqual(value, personal[key])) ||
-      (typeof last[key] === 'string' && last[key] === digestValue(value))
-    if (isPrivateSetting(key) && copied) {
+    if (
+      isPrivateSetting(key) &&
+      Object.hasOwn(personal, key) &&
+      isDeepStrictEqual(value, personal[key])
+    ) {
       delete result[key]
     } else if (key.toLowerCase() === 'env' && record(value)) {
       const source = personal[key]
       const env = { ...value }
       for (const [name, entry] of Object.entries(privateClaudeEnv(value))) {
-        if (copied || (record(source) && Object.hasOwn(source, name) && entry === source[name])) {
+        if (record(source) && Object.hasOwn(source, name) && entry === source[name]) {
           delete env[name]
         }
       }
@@ -64,8 +56,6 @@ export function cleanCopiedSettings(
       } else {
         delete result[key]
       }
-    } else if (key === 'mcpServers' && copied && record(value)) {
-      result[key] = selectSharedSettings({ mcpServers: value }).mcpServers
     }
   }
   cleanServers(result, personal, shared)
@@ -94,35 +84,17 @@ export function cleanCopiedState(
   return result
 }
 
-export async function removeExactCopy(source: string, target: string): Promise<boolean> {
-  const { liveForeignHold } = await recoverStaleHeldConfigs(target)
-  if (liveForeignHold) {
-    throw new Error('Claude profile file is being updated')
-  }
-  const entry = await lstatIfPresent(target)
-  if (!entry?.isFile() || entry.nlink !== 1n || !(await lstatIfPresent(source))?.isFile()) {
-    return false
-  }
-  const bytes = await readFile(source)
-  if (!bytes.length || !bytes.equals(await readFile(target))) {
-    return false
-  }
-  if (!record(parseJsonWithoutByteOrderMark(bytes.toString('utf8')))) {
-    return false
-  }
-  // Hold the directory entry before comparing again so a concurrent save survives.
-  const held = newHeldPathOf(target)
-  await rename(target, held)
-  let matched = false
+export async function exactLegacy(file: string): Promise<boolean> {
   try {
-    const latest = await lstatIfPresent(held)
-    matched =
-      !!latest?.isFile() &&
-      latest.ino === entry.ino &&
-      latest.dev === entry.dev &&
-      bytes.equals(await readFile(held))
-  } finally {
-    await (matched ? unlink(held) : restoreHeldAgentConfigAt(held, target))
+    await stat(file)
+  } catch (error) {
+    if (errnoCodeOrUnknown(error) === 'ENOENT' && !(await lstatIfPresent(file))) {
+      return false
+    }
+    throw error
   }
-  return matched
+  if (!(await readdir(dirname(file))).includes('.config.json')) {
+    throw new Error('Ambiguous Claude state filename')
+  }
+  return true
 }

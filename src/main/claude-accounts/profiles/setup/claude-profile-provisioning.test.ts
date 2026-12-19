@@ -8,7 +8,8 @@ import fs, {
   symlinkSync,
   writeFileSync
 } from 'node:fs'
-import { stat } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { rename, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -16,7 +17,7 @@ import { provisionClaudeProfile } from './claude-profile-provisioning'
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof fs.promises>()
-  return { ...actual, stat: vi.fn(actual.stat) }
+  return { ...actual, stat: vi.fn(actual.stat), rename: vi.fn(actual.rename) }
 })
 
 let root: string | undefined
@@ -524,13 +525,16 @@ it.skipIf(process.platform === 'win32')(
       const source = join(fixture.defaultHome, name)
       writeFileSync(source, text)
       const target = join(fixture.profileHome, name)
-      if (name === 'settings.json') {
+      if (name !== '.config.json') {
         linkSync(source, target)
       } else {
         symlinkSync(source, target)
       }
     }
+    const before = profileSnapshot(fixture.profileHome)
     await provisionClaudeProfile(fixture)
+    await provisionClaudeProfile(fixture)
+    expect(profileSnapshot(fixture.profileHome)).toEqual(before)
     for (const name of readdirSync(fixture.defaultHome)) {
       expect(readFileSync(join(fixture.defaultHome, name), 'utf8')).toBe(text)
     }
@@ -564,4 +568,249 @@ it('leaves a managed copy intact on EIO and retries once provenance is readable'
   await provisionClaudeProfile(fixture)
   expect(readFileSync(local, 'utf8')).toBe(text)
   expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({})
+})
+
+function profileSnapshot(dir: string) {
+  return readdirSync(dir)
+    .sort()
+    .map((name) => {
+      const file = join(dir, name)
+      const { ino, nlink, ctimeNs } = fs.lstatSync(file, { bigint: true })
+      return [
+        name,
+        ino,
+        nlink,
+        ctimeNs,
+        fs.lstatSync(file).isFile() ? readFileSync(file, 'utf8') : null
+      ]
+    })
+}
+
+function upgrade() {
+  const fixture = { ...profileFixture(), firstSetup: false }
+  const account = join(fixture.profileHome, '..')
+  const target = join(fixture.profileHome, 'settings.json')
+  const source = join(fixture.defaultHome, 'settings.json')
+  const record = join(account, 'settings-sync.json')
+  const run = () => provisionClaudeProfile(fixture)
+  const repeat = async () => {
+    const snapshot = () => [profileSnapshot(account), profileSnapshot(fixture.profileHome)]
+    const before = snapshot()
+    expect((await run()).warnings).toEqual([])
+    expect(snapshot()).toEqual(before)
+  }
+  return { ...fixture, target, source, record, run, repeat }
+}
+
+function syncDigests(settings: Record<string, unknown>) {
+  return JSON.stringify(
+    Object.fromEntries(
+      Object.entries(settings).map(([key, value]) => [
+        key,
+        createHash('sha256').update(JSON.stringify(value)).digest('hex')
+      ])
+    )
+  )
+}
+
+it.skipIf(process.platform === 'win32').each(['source', 'record'])(
+  'leaves account preferences untouched across repeated setup with a linked %s',
+  async (kind) => {
+    const { source, target, record, userHome, run, repeat } = upgrade()
+    const prefs = JSON.stringify({ model: 'custom', hooks: { Stop: [] } })
+    writeFileSync(target, prefs)
+    const personal = kind === 'source' ? join(userHome, 'prefs') : source
+    writeFileSync(personal, '{"model":"default"}')
+    if (kind === 'source') {
+      symlinkSync(personal, source)
+    } else {
+      symlinkSync(record, record)
+    }
+    expect((await run()).warnings).toEqual([])
+    await repeat()
+    expect(readFileSync(target, 'utf8')).toBe(prefs)
+  }
+)
+
+it('applies pending shared additions, edits and removals before advancing the record', async () => {
+  const { source, target, record, run, repeat } = upgrade()
+  const prior = { theme: 'light', effort: 'low' }
+  const own = { model: 'custom', hooks: { Stop: [] } }
+  const next = { theme: 'dark', permissions: { allow: ['Read'] } }
+  writeFileSync(record, syncDigests(prior))
+  writeFileSync(target, JSON.stringify({ ...prior, ...own, apiKeyHelper: 'old' }), { mode: 0o600 })
+  writeFileSync(source, JSON.stringify({ ...next, apiKeyHelper: 'old' }), { mode: 0o644 })
+  expect((await run()).warnings).toEqual([])
+  expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ ...next, ...own })
+  expect(readFileSync(record, 'utf8').trim()).toBe(syncDigests(next))
+  if (process.platform !== 'win32') {
+    expect(fs.statSync(target).mode & 0o777).toBe(0o600)
+  }
+  await repeat()
+})
+
+it.each(['absent', 'changed'])(
+  'does not retire credentials on historical hashes when personal settings are %s',
+  async (kind) => {
+    const { source, target, record, run, repeat } = upgrade()
+    const settings = (value: string) => ({
+      env: { ANTHROPIC_BASE_URL: value },
+      apiKeyHelper: value,
+      mcpServers: { tool: { command: 'tool', headers: { Authorization: value } } }
+    })
+    writeFileSync(record, syncDigests(settings('old')))
+    writeFileSync(target, JSON.stringify(settings('old')))
+    if (kind === 'changed') {
+      writeFileSync(source, JSON.stringify(settings('new')))
+    }
+    expect((await run()).warnings).toEqual([])
+    await repeat()
+    expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual(settings('old'))
+  }
+)
+
+it('retries a failed legacy lookup without using the fallback state', async () => {
+  const { defaultHome, profileHome, userHome, run } = upgrade()
+  const personal = join(defaultHome, '.config.json')
+  const managed = join(profileHome, '.config.json')
+  const primary = join(profileHome, '.claude.json')
+  for (const path of [personal, managed, primary, join(userHome, '.claude.json')]) {
+    writeFileSync(path, '{"apiKeyHelper":"old"}')
+  }
+  await vi.mocked(stat).withImplementation(
+    (path, options) => {
+      if (path === personal) {
+        throw Object.assign(new Error('I/O error'), { code: 'EIO' })
+      }
+      return fs.promises.stat(path, options)
+    },
+    async () => {
+      expect((await run()).surfaces['.claude.json']).toBe('failed')
+      expect(fs.existsSync(managed)).toBe(true)
+      expect(readFileSync(primary, 'utf8')).toContain('old')
+    }
+  )
+  expect((await run()).warnings).toEqual([])
+  expect(fs.existsSync(managed)).toBe(false)
+  expect(JSON.parse(readFileSync(primary, 'utf8'))).toEqual({})
+})
+
+it('validates the selected state before retiring an exact copy', async () => {
+  const { defaultHome, profileHome, run } = upgrade()
+  const invalid = '{"env":{"ANTHROPIC_BASE_URL":42}}'
+  for (const home of [defaultHome, profileHome]) {
+    writeFileSync(join(home, '.config.json'), invalid)
+  }
+  expect((await run()).surfaces['.claude.json']).toBe('failed')
+  expect(readFileSync(join(profileHome, '.config.json'), 'utf8')).toBe(invalid)
+})
+
+it('recovers a held local file even after its personal source disappears', async () => {
+  const { profileHome, run } = upgrade()
+  const local = join(profileHome, 'settings.local.json')
+  writeFileSync(`${local}.orca-publishing`, '{"apiKeyHelper":"own"}')
+  await Promise.all([run(), run()])
+  expect(readFileSync(local, 'utf8')).toBe('{"apiKeyHelper":"own"}')
+  expect(fs.existsSync(`${local}.orca-publishing`)).toBe(false)
+})
+
+it.skipIf(process.platform === 'win32')(
+  'never publishes into personal state through a swapped target',
+  async () => {
+    const { profileHome, userHome, run } = upgrade()
+    const personal = join(userHome, '.claude.json')
+    const managed = join(profileHome, '.claude.json')
+    for (const file of [personal, managed]) {
+      writeFileSync(file, '{"env":{"ANTHROPIC_BASE_URL":"old"}}')
+    }
+    const before = profileSnapshot(userHome)
+    await vi.mocked(rename).withImplementation(
+      async (from, to) => {
+        if (from === managed) {
+          rmSync(managed)
+          symlinkSync(personal, managed)
+        }
+        await fs.promises.rename(from, to)
+      },
+      async () => {
+        expect((await run()).surfaces['.claude.json']).toBe('failed')
+      }
+    )
+    expect(profileSnapshot(userHome)).toEqual(before)
+    expect(fs.readlinkSync(managed)).toBe(personal)
+  }
+)
+
+it.each(['during publication', 'after publication'])(
+  'keeps a new account save %s on retry',
+  async (when) => {
+    const { source, target, record, run, repeat } = upgrade()
+    const initial = '{"apiKeyHelper":"old"}'
+    const edit = '{"apiKeyHelper":"old","model":"custom"}'
+    writeFileSync(source, initial)
+    writeFileSync(target, initial)
+    await vi.mocked(rename).withImplementation(
+      async (from, to) => {
+        if (from === target && when === 'during publication') {
+          writeFileSync(target, edit)
+        }
+        if (
+          String(to).endsWith('settings.json.provider-cleanup-v1') &&
+          when === 'after publication'
+        ) {
+          throw new Error('interrupted')
+        }
+        await fs.promises.rename(from, to)
+      },
+      async () => {
+        expect((await run()).surfaces['settings.json']).toBe('failed')
+      }
+    )
+    if (when === 'after publication') {
+      expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({})
+      writeFileSync(target, edit)
+    } else {
+      expect(fs.existsSync(record)).toBe(false)
+    }
+    expect((await run()).warnings).toEqual([])
+    await repeat()
+    expect(readFileSync(target, 'utf8')).toBe(edit)
+  }
+)
+
+it.skipIf(process.platform === 'win32')(
+  'does not use the primary file while legacy state loops',
+  async () => {
+    const { defaultHome, userHome, profileHome, run } = upgrade()
+    const legacy = join(defaultHome, '.config.json')
+    symlinkSync(legacy, legacy)
+    const managed = join(profileHome, '.claude.json')
+    const text = '{"apiKeyHelper":"old"}'
+    writeFileSync(managed, text)
+    writeFileSync(join(userHome, '.claude.json'), text)
+    expect((await run()).surfaces['.claude.json']).toBe('failed')
+    expect(readFileSync(managed, 'utf8')).toBe(text)
+    rmSync(legacy)
+    expect((await run()).warnings).toEqual([])
+    expect(JSON.parse(readFileSync(managed, 'utf8'))).toEqual({})
+  }
+)
+
+it('refuses cleanup if the personal value changes while the target is held', async () => {
+  const { source, target, run } = upgrade()
+  const text = '{"apiKeyHelper":"old"}'
+  writeFileSync(source, text)
+  writeFileSync(target, text)
+  await vi.mocked(rename).withImplementation(
+    async (from, to) => {
+      await fs.promises.rename(from, to)
+      if (from === target) {
+        writeFileSync(source, '{"apiKeyHelper":"new"}')
+      }
+    },
+    async () => {
+      expect((await run()).surfaces['settings.json']).toBe('failed')
+    }
+  )
+  expect(readFileSync(target, 'utf8')).toBe(text)
 })

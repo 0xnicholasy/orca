@@ -1,14 +1,11 @@
-import { statSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
 import { basename, dirname } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { lstatIfPresent as inspectFile } from '../../../filesystem/merged-directory-link'
 import { CLAUDE_AUTH_ENV_VARS, isAuthLikeCustomHeaders } from '../../runtime-auth/environment'
-import { writeFileAtomically } from '../../../filesystem/atomic-file-publication'
+import { publishProfileFile, revision, unsafe } from './claude-profile-publication'
 import { readClaudeProfileObject, type ClaudeProfileRead } from '../claude-profile-paths'
-import { cleanCopiedSettings, digestValue, removeExactCopy } from './claude-profile-legacy-settings'
+import { cleanCopiedSettings, digestValue } from './claude-profile-legacy-settings'
 import { privateProfileFiles } from './claude-profile-sharing'
-import { lstatIfPresent } from './claude-profile-prompt-history'
 import {
   ClaudeProfileSurfaceError,
   type ClaudeProfileSurfaceOutcome
@@ -126,9 +123,14 @@ export async function syncClaudeProfileSettings(
   target: string,
   record: string,
   isPrivateFile = privateProfileFiles(dirname(source)),
-  migrate = false
+  eligible?: string[]
 ): Promise<ClaudeProfileSurfaceOutcome> {
-  if (lstatIfPresent(target)?.isSymbolicLink()) {
+  const original = await inspectFile(source)
+  const previous = await inspectFile(record)
+  if (
+    unsafe(previous, original) ||
+    (original?.isSymbolicLink() && (eligible || (!previous && (await inspectFile(target)))))
+  ) {
     return 'user-owned'
   }
   if (await isPrivateFile(source, 'settings')) {
@@ -141,55 +143,34 @@ export async function syncClaudeProfileSettings(
   if (input.kind === 'absent' && basename(source) === 'settings.local.json') {
     return 'absent'
   }
+  const snapshot = {
+    path: source,
+    original,
+    text: input.kind === 'present' ? input.text : undefined
+  }
   const personal = input.kind === 'present' ? input.value : {}
   const defaults = selectSharedSettings(personal)
   const legacy = {
     env: legacyEnvDigests(personal.env),
     mcpServers: isPlainRecord(personal.mcpServers) ? digestValue(personal.mcpServers) : undefined
   }
-  if (migrate) {
-    if ((await inspectFile(source))?.isSymbolicLink()) {
-      return 'user-owned'
-    }
-    const entry = await inspectFile(record)
-    if (entry && (!entry.isFile() || entry.nlink !== 1n)) {
-      return 'user-owned'
-    }
-  }
   const lastSync = readClaudeProfileObject(record)
   const digests = digestSettings(defaults)
   const local = basename(source) === 'settings.local.json'
-  if (migrate && lastSync.kind === 'unavailable') {
+  if (lastSync.kind === 'unavailable') {
     throw new ClaudeProfileSurfaceError('unreadable', 'Profile settings record is unreadable')
   }
   let outcome: ClaudeProfileSurfaceOutcome | undefined
-  if (
-    local &&
-    !Object.keys(defaults).length &&
-    migrate &&
-    (await removeExactCopy(source, target))
-  ) {
-    outcome = 'synced'
-  }
-  let planned: { read: string; settings: Record<string, unknown> } | undefined
-  // Write only once a fresh read matches the merge's input, so a save made meanwhile is merged too.
   for (let reads = 0; reads < 4 && !outcome; reads++) {
+    const entry = await inspectFile(target)
+    if (unsafe(entry, original)) {
+      return 'user-owned'
+    }
     const current = readClaudeProfileObject(target)
-    // Replace a copy that does not parse, but never one that could not be read.
-    if (current.kind === 'unavailable' && (migrate || !(current.error instanceof SyntaxError))) {
+    if (current.kind === 'unavailable' && (eligible || !(current.error instanceof SyntaxError))) {
       throw new ClaudeProfileSurfaceError('unreadable', 'Profile Claude settings are unreadable')
     }
-    const read =
-      current.kind === 'present'
-        ? JSON.stringify(current.value)
-        : current.kind === 'absent'
-          ? ''
-          : `unparsed:${current.text}`
-    if (planned?.read === read) {
-      writeFileAtomically(target, `${JSON.stringify(planned.settings, null, 2)}\n`, {
-        mode: input.kind === 'present' ? statSync(source).mode & 0o777 : 0o600
-      })
-      outcome = 'synced'
+    if (revision(await inspectFile(target)) !== revision(entry)) {
       continue
     }
     if (
@@ -201,29 +182,42 @@ export async function syncClaudeProfileSettings(
       return 'unchanged'
     }
     let settings: Record<string, unknown>
-    if (!migrate || current.kind !== 'present') {
-      settings = mergeSettings(defaults, digests, current, lastSync, legacy)
-    } else if (local) {
-      const copied =
-        isDeepStrictEqual(current.value, personal) &&
-        (await readFile(source)).equals(await readFile(target))
-      settings = copied ? defaults : current.value
+    let remove = false
+    if (eligible && current.kind === 'present') {
+      const migrate = eligible[0] === revision(entry)
+      if (local) {
+        const copied = migrate && input.kind === 'present' && current.text === input.text
+        settings = copied ? defaults : current.value
+        remove = copied && !Object.keys(defaults).length
+      } else {
+        const value = migrate
+          ? cleanCopiedSettings(current.value, personal, defaults)
+          : current.value
+        settings =
+          lastSync.kind === 'present'
+            ? mergeSettings(defaults, digests, { ...current, value }, lastSync, legacy)
+            : value
+      }
     } else {
-      settings = cleanCopiedSettings(
-        current.value,
-        personal,
-        defaults,
-        lastSync.kind === 'present' ? lastSync.value : {}
-      )
+      settings = mergeSettings(defaults, digests, current, lastSync, legacy)
     }
-    const unchanged =
-      current.kind === 'present'
-        ? JSON.stringify(settings) === read
-        : current.kind === 'absent' && input.kind === 'absent'
-    if (unchanged) {
+    if (
+      !remove &&
+      (current.kind === 'present'
+        ? isDeepStrictEqual(settings, current.value)
+        : current.kind === 'absent' && input.kind === 'absent')
+    ) {
       outcome = 'unchanged'
+    } else {
+      await publishProfileFile(
+        target,
+        entry,
+        current.kind === 'absent' ? null : (current.text ?? null),
+        remove ? null : `${JSON.stringify(settings, null, 2)}\n`,
+        snapshot
+      )
+      outcome = 'synced'
     }
-    planned = { read, settings }
   }
   if (!outcome) {
     throw new ClaudeProfileSurfaceError('locked', 'Profile Claude settings kept changing')
@@ -231,7 +225,13 @@ export async function syncClaudeProfileSettings(
   if (
     JSON.stringify(digests) !== JSON.stringify(lastSync.kind === 'present' ? lastSync.value : null)
   ) {
-    writeFileAtomically(record, `${JSON.stringify(digests)}\n`, { mode: 0o600 })
+    await publishProfileFile(
+      record,
+      previous,
+      lastSync.kind === 'present' ? lastSync.text : null,
+      `${JSON.stringify(digests)}\n`,
+      snapshot
+    )
   }
   return outcome
 }
