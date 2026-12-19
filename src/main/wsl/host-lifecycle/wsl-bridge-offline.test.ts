@@ -25,11 +25,9 @@ const {
   runAsWslBridgeMove,
   setWslBridgeOfflineProjectRoots,
   WslBridgeOfflineError,
-  wslBridgeOffline,
   wslBridgeOfflineDistroOfPath,
   wslBridgeOfflineProjectRoots
 } = await import('./wsl-bridge-offline')
-const { wslBridgeOfflineQaOverride } = await import('./wsl-bridge-offline-qa-override')
 
 const REPO = '\\\\wsl.localhost\\Ubuntu\\home\\dev\\app'
 const WORKTREE = '\\\\wsl.localhost\\Ubuntu\\home\\dev\\workspaces\\app-feature'
@@ -59,16 +57,6 @@ describe('the offline end state for leftover bridge projects', () => {
   afterEach(() => {
     Object.defineProperty(process, 'platform', platform)
     resetWslBridgeOfflineForTests()
-  })
-
-  it('can only turn off mid-run: once a read is off, a later yes never brings it back', () => {
-    let allowed = true
-    noteWslBridgeOffline(true, () => allowed)
-    expect(wslBridgeOffline()).toBe(true)
-    allowed = false
-    expect(wslBridgeOffline()).toBe(false)
-    allowed = true
-    expect(wslBridgeOffline()).toBe(false)
   })
 
   describe('gate off (the default)', () => {
@@ -183,17 +171,5 @@ describe('the offline end state for leftover bridge projects', () => {
       Object.defineProperty(process, 'platform', { value: 'darwin' })
       expect(wslBridgeOfflineDistroOfPath(REPO)).toBeNull()
     })
-  })
-
-  it('reads the QA override on prerelease builds only', () => {
-    const env = { ORCA_QA_WSL_BRIDGE_OFFLINE: 'on' }
-    expect(wslBridgeOfflineQaOverride(env, '1.4.400-rc.1')).toBe(true)
-    expect(wslBridgeOfflineQaOverride({ ORCA_QA_WSL_BRIDGE_OFFLINE: 'off' }, '1.4.400-rc.1')).toBe(
-      false
-    )
-    expect(wslBridgeOfflineQaOverride(env, '1.4.400')).toBeNull()
-    expect(wslBridgeOfflineQaOverride({ ORCA_QA_WSL_BRIDGE_OFFLINE: 'yes' }, '1.4.400-rc.1')).toBe(
-      null
-    )
   })
 })

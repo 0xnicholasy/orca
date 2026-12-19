@@ -81,25 +81,20 @@ export function wslBridgeOfflineFolderGroupRows(
 }
 
 /**
+ * `none`: moves are paused (serve-only, a closed gate or a block), so only Remove is offered.
  * `convert`: WSL 1 can't run a host, so the conversion command comes first, then Move.
- * `restart`: the WSL hosts switch went off mid-run; offline lasts until relaunch, which lifts it
- * (even on WSL 1, so it comes first).
- * `move`: the existing move to the distro's host. `none`: moves are paused (serve-only or a
- * block), so only Remove is offered.
+ * `move`: the existing move to the distro's host; with the WSL hosts switch off, the click turns it on.
+ * `gateAccepts`: main accepts new WSL work, whatever the user's switch says.
  */
-export type WslBridgeOfflineNextStep = 'convert' | 'restart' | 'move' | 'none'
+export type WslBridgeOfflineNextStep = 'convert' | 'move' | 'none'
 
 export function wslBridgeOfflineNextStep(args: {
   distro: string
   registry: WslBridgeDistroRegistry
-  settingOn: boolean
-  acceptsNewWork: boolean
+  gateAccepts: boolean
 }): WslBridgeOfflineNextStep {
-  if (!args.settingOn) {
-    return 'restart'
+  if (!args.gateAccepts) {
+    return 'none'
   }
-  if (args.registry?.wsl1.has(wslMoveOrchestratorDistroKey(args.distro))) {
-    return 'convert'
-  }
-  return args.acceptsNewWork ? 'move' : 'none'
+  return args.registry?.wsl1.has(wslMoveOrchestratorDistroKey(args.distro)) ? 'convert' : 'move'
 }
