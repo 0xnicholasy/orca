@@ -168,7 +168,7 @@ export const POSIX_HOOK_BOUNDED_STDIN: PosixHookStdinReader = {
   prelude: []
 }
 
-// POSIX hooks must drain stdin before any no-op exit to prevent agent-side broken pipes.
+// Exit immediately outside Orca before any reader prelude or stdin read; in-pane callers still capture stdin.
 export function buildPosixHookPayloadCapture(
   emptyPayloadPolicy: PosixHookEmptyPayloadPolicy = 'exit',
   stdinReader: PosixHookStdinReader = { reader: POSIX_HOOK_STDIN_READER, prelude: [] }
@@ -176,6 +176,7 @@ export function buildPosixHookPayloadCapture(
   const emptyPayloadLines =
     emptyPayloadPolicy === 'empty-object' ? ["  payload='{}'"] : ['  exit 0']
   return [
+    buildPosixPaneEarlyExitCommand(),
     ...stdinReader.prelude,
     `payload=$(${stdinReader.reader})`,
     'if [ -z "$payload" ]; then',
@@ -240,13 +241,15 @@ export const WINDOWS_HOOK_STDIN_DRAIN_COMMAND = `${WINDOWS_HOOK_STDIN_READER} >n
 export const WINDOWS_HOOK_ENDPOINT_LOAD_COMMAND =
   'set "ORCA_AGENT_HOOK_CURL_CONFIG="\r\nif defined ORCA_AGENT_HOOK_ENDPOINT if exist "%ORCA_AGENT_HOOK_ENDPOINT%" call "%%ORCA_AGENT_HOOK_ENDPOINT%%" 2>nul'
 
-const WINDOWS_HOOK_ENVIRONMENT_VARS = [
-  'ORCA_AGENT_HOOK_PORT',
-  'ORCA_AGENT_HOOK_TOKEN',
-  ORCA_PANE_ENV
-] as const
+const WINDOWS_HOOK_COORDINATE_VARS = ['ORCA_AGENT_HOOK_PORT', 'ORCA_AGENT_HOOK_TOKEN'] as const
+const WINDOWS_HOOK_ENVIRONMENT_VARS = [...WINDOWS_HOOK_COORDINATE_VARS, ORCA_PANE_ENV] as const
 
-// Windows callers may leave stdin open outside Orca: guard first; POSIX must capture first to avoid EPIPE.
+/** Check listener coordinates after pane admission and endpoint refresh. */
+export function buildWindowsHookCoordinateGuardLines(): string[] {
+  return WINDOWS_HOOK_COORDINATE_VARS.map((name) => `if "%${name}%"=="" exit /b 0`)
+}
+
+// Combined guard kept for callers whose pane admission is not yet split before endpoint refresh.
 export function buildWindowsHookEnvironmentGuardLines(): string[] {
   return WINDOWS_HOOK_ENVIRONMENT_VARS.map((name) => `if "%${name}%"=="" exit /b 0`)
 }

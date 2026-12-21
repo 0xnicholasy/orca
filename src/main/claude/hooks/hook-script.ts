@@ -21,7 +21,8 @@ import {
   WINDOWS_HOOK_ENDPOINT_LOAD_COMMAND,
   buildPosixHookPayloadCapture,
   buildPosixHookSpoolLines,
-  buildWindowsHookEnvironmentGuardLines,
+  buildWindowsCmdPaneEarlyExitLine,
+  buildWindowsHookCoordinateGuardLines,
   POSIX_HOOK_STDIN_EXEC
 } from '../../agent-hooks/installation/scripts/hook-stdin-contract'
 import {
@@ -54,10 +55,11 @@ export function getManagedScript(
       'echo {}',
       // CLAUDE_CODE_SUBPROCESS_ENV_SCRUB drops ORCA_PANE_KEY; restore it before any guard reads it.
       ...buildWindowsScrubSafeEnvRestoreLines(),
+      // Exit before endpoint load or stdin reads outside Orca (#11549).
+      buildWindowsCmdPaneEarlyExitLine(),
       // Refresh endpoint coordinates for PTYs surviving an Orca restart.
       WINDOWS_HOOK_ENDPOINT_LOAD_COMMAND,
-      // Outside an Orca pane the caller may abandon stdin; exit before owning it (#11549).
-      ...buildWindowsHookEnvironmentGuardLines(),
+      ...buildWindowsHookCoordinateGuardLines(),
       WINDOWS_CLAUDE_BACKGROUND_JOB_GUARD,
       ...(options.skipWhenGrokImportsClaude ? buildWindowsGrokReplayGuardLines() : []),
       ...(options.skipWhenCursorImportsClaude ? buildWindowsCursorReplayGuardLines() : []),
