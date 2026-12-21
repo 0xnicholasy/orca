@@ -9,7 +9,7 @@ import {
 } from '../../agent-hooks/installation/scripts/managed-hook-script-refresh'
 import {
   buildWindowsCmdPaneEarlyExitLine,
-  buildWindowsHookCoordinateGuardLines,
+  buildWindowsHookEnvironmentGuardLines,
   WINDOWS_HOOK_STDIN_DRAIN_COMMAND
 } from '../../agent-hooks/installation/scripts/hook-stdin-contract'
 import {
@@ -84,7 +84,8 @@ export function getWindowsClaudeHookEntry(): string {
     '"%ORCA_CLAUDE_HOOK_IMPL%"',
     ':missing_impl',
     'echo {}',
-    ...buildWindowsHookCoordinateGuardLines(),
+    // Require canonical ORCA_PANE_KEY before draining stdin so alias-only callers return immediately.
+    ...buildWindowsHookEnvironmentGuardLines(),
     WINDOWS_CLAUDE_BACKGROUND_JOB_GUARD,
     WINDOWS_HOOK_STDIN_DRAIN_COMMAND,
     'exit /b 0',

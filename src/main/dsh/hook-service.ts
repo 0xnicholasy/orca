@@ -53,7 +53,7 @@ import {
   readManagedDshHookEvents
 } from './hook-settings'
 
-function getManagedScript(target: 'local' | 'posix' = 'local'): string {
+export function getManagedScript(target: 'local' | 'posix' = 'local'): string {
   if (target === 'local' && process.platform === 'win32') {
     return [
       '@echo off',

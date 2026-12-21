@@ -53,7 +53,7 @@ import {
 } from './standalone-hooks'
 
 // Kiro injects hook stdout into model context; every path must stay silent.
-function getManagedScript(target: 'local' | 'posix' = 'local'): string {
+export function getManagedScript(target: 'local' | 'posix' = 'local'): string {
   if (target === 'local' && process.platform === 'win32') {
     return [
       '@echo off',

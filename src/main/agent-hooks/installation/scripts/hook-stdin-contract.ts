@@ -171,12 +171,13 @@ export const POSIX_HOOK_BOUNDED_STDIN: PosixHookStdinReader = {
 // Exit immediately outside Orca before any reader prelude or stdin read; in-pane callers still capture stdin.
 export function buildPosixHookPayloadCapture(
   emptyPayloadPolicy: PosixHookEmptyPayloadPolicy = 'exit',
-  stdinReader: PosixHookStdinReader = { reader: POSIX_HOOK_STDIN_READER, prelude: [] }
+  stdinReader: PosixHookStdinReader = { reader: POSIX_HOOK_STDIN_READER, prelude: [] },
+  options: { guardPane?: boolean } = {}
 ): string[] {
   const emptyPayloadLines =
     emptyPayloadPolicy === 'empty-object' ? ["  payload='{}'"] : ['  exit 0']
   return [
-    buildPosixPaneEarlyExitCommand(),
+    ...(options.guardPane === false ? [] : [buildPosixPaneEarlyExitCommand()]),
     ...stdinReader.prelude,
     `payload=$(${stdinReader.reader})`,
     'if [ -z "$payload" ]; then',
