@@ -15,7 +15,6 @@ import {
 import { recordManagedHookInstallFailure } from '../../../agent-hooks/installation/install-telemetry'
 import { getClaudeAgentViewService } from '../../../claude/agent-view/agent-view-service'
 import { hermesLaunchNeedsPlugin } from '../../../hermes/hermes-arguments-profile'
-import { isWslHostOrcadProcess } from '../../../wsl/filesystem/wsl-guest-windows-drive-path'
 import type { RuntimeClientSettingsUpdate } from './runtime-client-settings-shape'
 
 type HookReconcileSettings = AgentLaunchProfileSettings & NonNullable<AgentStatusHooksSettings>
@@ -59,7 +58,8 @@ export function enqueueManagedHookReconcile(
 
 export async function applyManagedHookReconcile(
   getSettings: () => AgentViewSettings | undefined,
-  hermesOnly: boolean
+  hermesOnly: boolean,
+  keepSharedEntries: boolean
 ): Promise<void> {
   const settings = getSettings()
   if (!settings) {
@@ -74,7 +74,7 @@ export async function applyManagedHookReconcile(
   await applyAgentStatusHooksEnabled(enabled, settings, {
     agents: hermesOnly ? ['hermes'] : undefined,
     // R42, COMPAT(wsl-bridge): the bridge's panes in this distro share these entries; drop at D4.
-    keepSharedEntries: isWslHostOrcadProcess(),
+    keepSharedEntries,
     shouldHydrateShellPath: getAppEnvironment().isPackaged(),
     onInstallError: recordManagedHookInstallFailure,
     shouldContinue: (agent) => {

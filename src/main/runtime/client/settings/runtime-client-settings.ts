@@ -20,6 +20,7 @@ import { projectChatPreferences } from '../../agent-session/launch/runtime-nativ
 import { normalizeDesktopTerminalScrollbackRows } from '../../../../shared/terminal/replay/terminal-scrollback-policy'
 import { TERMINAL_DEFAULT_WORD_SEPARATOR } from '../../../../shared/terminal/input/terminal-word-separator'
 import type { TerminalQuickCommand } from '../../../../shared/terminal/quick-commands/terminal-quick-command-types'
+import { isWslHostOrcadProcess } from '../../../wsl/filesystem/wsl-guest-windows-drive-path'
 import { hermesLaunchNeedsPlugin } from '../../../hermes/hermes-arguments-profile'
 import type { RuntimeStore } from '../../construction/runtime-store-contract'
 import { normalizePRAutoRefreshCadence } from '../../../../shared/source-control/hosted-review/review-refresh-policy'
@@ -303,7 +304,11 @@ export class RuntimeClientSettingsController {
         if (generation !== this.reconciliationGeneration) {
           return
         }
-        await hookReconcile.applyManagedHookReconcile(() => this.store?.getSettings(), hermesOnly)
+        await hookReconcile.applyManagedHookReconcile(
+          () => this.store?.getSettings(),
+          hermesOnly,
+          isWslHostOrcadProcess()
+        )
       },
       (task) => {
         const next = this.reconciliationTail.then(task)
