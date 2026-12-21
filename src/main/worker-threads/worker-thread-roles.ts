@@ -1,5 +1,6 @@
 /** Thread names: crash reports and native samples show these instead of "WorkerThread". */
 export type WorkerThreadRole =
+  | 'orca-agent-hook-consent'
   | 'orca-agent-identity'
   | 'orca-imessage'
   | 'orca-bots-db'

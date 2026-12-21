@@ -1,5 +1,8 @@
+import { AGENT_HOOK_CONSENT_ACTIVE } from '../../src/shared/agent-hook-listener/configuration/agent-hook-consent'
+
 // Electron is unavailable in main-process worker threads too (verified Electron 43); scan their graphs rather than trusting entry comments.
 export const WORKER_THREAD_ENTRY_NAMES = [
+  ...(AGENT_HOOK_CONSENT_ACTIVE ? (['agent-hook-consent-worker-entry'] as const) : []),
   'runtime-environment-store-worker-entry',
   'warp-theme-parser-worker',
   'foreign-sqlite-reader-entry',

@@ -1,4 +1,5 @@
 import { pendingAgentHookBirthProof } from '../../../agent-hooks/installation/agent-hook-birth-proof'
+import { acquireLocalTreatmentAgentHookLock } from '../../../agent-hooks/installation/agent-hook-operation-coordinator'
 import {
   agentHookSettingsForOtherHost,
   isAgentHookInstallAllowed
@@ -31,6 +32,7 @@ export function createCodexRuntimeHomeLaunchPreparation(deps: {
     }
     let mirrorHomes: CodexSettingsPromotionHomes | undefined
     let configComplete = false
+    let releaseHookLock: (() => void) | null = null
     let configResult: { value: boolean } | { error: unknown } | undefined
     const configPreparation: CodexLaunchConfigPreparation = {
       pendingMirror: () => (mirrorHomes && !configResult ? mirrorHomes : null),
@@ -98,8 +100,10 @@ export function createCodexRuntimeHomeLaunchPreparation(deps: {
         hookTarget?.runtime === 'wsl'
           ? agentHookSettingsForOtherHost(deps.getSettings())
           : deps.getSettings()
+      releaseHookLock =
+        hookTarget?.runtime === 'wsl' ? () => {} : await acquireLocalTreatmentAgentHookLock()
       const initialHookSettings = resolveHookSettings()
-      if (isAgentHookInstallAllowed(initialHookSettings, 'codex')) {
+      if (releaseHookLock && isAgentHookInstallAllowed(initialHookSettings, 'codex')) {
         const isHooksEnabled = (): boolean => {
           const current = resolveHookSettings()
           return (
@@ -135,6 +139,8 @@ export function createCodexRuntimeHomeLaunchPreparation(deps: {
           )
         }
       }
+      releaseHookLock?.()
+      releaseHookLock = null
       if (!configComplete) {
         configPreparation.run()
       }
@@ -145,6 +151,7 @@ export function createCodexRuntimeHomeLaunchPreparation(deps: {
       }
       return runtimeHomePath
     } finally {
+      releaseHookLock?.()
       if (!configComplete) {
         configPreparation.run()
       }

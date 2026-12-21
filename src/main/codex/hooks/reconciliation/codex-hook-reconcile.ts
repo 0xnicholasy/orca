@@ -1,4 +1,5 @@
 import { withTimeout } from '../../../../shared/concurrency/promise-timeout-fallback'
+import * as hookCoord from '../../../agent-hooks/installation/agent-hook-operation-coordinator'
 import {
   CODEX_HOOK_LAUNCH_WAIT_MS,
   readKnownCodexHookAnswerAsync,
@@ -66,6 +67,13 @@ export function startCodexHooks({
 /** Concurrent calls request another pass; reconciliation failures are logged. */
 export function reconcileCodexHooks(request: ReconcileRequest = {}): Promise<void> {
   releaseStartup?.()
+  // Never await an outer `running` pass that may itself wait on the shared hook queue.
+  if (hookCoord.isInsideLocalAgentHookQueue()) {
+    if (request.convertOlderForms) {
+      convertRequested = true
+    }
+    return reconcileOnce(request.realHomeLaunch === true)
+  }
   return reconcileAfter(Promise.resolve(), request)
 }
 
@@ -153,13 +161,18 @@ async function reconcileOnce(realHomeLaunch: boolean): Promise<void> {
   if (answer?.kind === 'refused' || (answer?.kind === 'pending' && answer.codexMissing)) {
     return
   }
+  const release = await hookCoord.acquireLocalTreatmentAgentHookLock()
+  if (!release || !current.isEnabled()) {
+    release?.()
+    return
+  }
   const convertOlderForms = convertRequested
   convertRequested = false
   await reconcileRealHomeCodexHookEntries({
     hashes: answer?.kind === 'hashes' ? answer.hashes : null,
     isEnabled: () => current.isEnabled(),
     convertOlderForms
-  })
+  }).finally(release)
 }
 
 async function findCodexAnswer(realHomeLaunch: boolean): Promise<CodexHookAnswer | null> {

@@ -10,8 +10,13 @@ import {
   SETTINGS_CHANGED_WHITELIST,
   type SettingsChangedKey
 } from '../../../shared/telemetry/schemas/telemetry-property-schemas'
-import { isAgentHookInstallEnabled } from '../../../shared/agent-hook-listener/configuration/agent-hook-consent'
+import {
+  isAgentHookConsentProfile,
+  isAgentHookInstallEnabled,
+  isLocalAgentStatusHooksEnabled
+} from '../../../shared/agent-hook-listener/configuration/agent-hook-consent'
 import { pendingAgentHookBirthProof } from '../../agent-hooks/installation/agent-hook-birth-proof'
+import { acquireLocalTreatmentAgentHookLock } from '../../agent-hooks/installation/agent-hook-operation-coordinator'
 import { applyElectronProxySettings } from '../../network/proxy-settings'
 import { applyBrowserSessionProxies } from '../../browser/sessions/proxy/browser-session-proxy'
 import { applyProxyToElectronUpdaterSession } from '../../updater/lifecycle/electron-updater-proxy-session'
@@ -74,9 +79,18 @@ export async function applySettingsUpdateSideEffects(args: {
     // A profile created by this launch has no route yet; wait before reconciling hooks or Agent View.
     await birthProof
   }
-  const latestSettings = birthProof ? store.getSettings() : result
-  const { getClaudeAgentViewService } = await import('../../claude/agent-view/agent-view-service')
-  await getClaudeAgentViewService().reconcile(latestSettings)
+  const releaseHookLock = await acquireLocalTreatmentAgentHookLock(store)
+  const latestSettings =
+    birthProof || isAgentHookConsentProfile(store.getSettings()) ? store.getSettings() : result
+  try {
+    const { getClaudeAgentViewService } = await import('../../claude/agent-view/agent-view-service')
+    if (releaseHookLock) {
+      await getClaudeAgentViewService().reconcile(latestSettings)
+    }
+  } catch (e) {
+    releaseHookLock?.()
+    throw e
+  }
   const hookSettingChanged =
     ('agentStatusHooksEnabled' in sanitizedArgs &&
       (result.agentStatusHooksEnabled ||
@@ -84,14 +98,19 @@ export async function applySettingsUpdateSideEffects(args: {
     ('disabledTuiAgents' in sanitizedArgs &&
       !haveSameDisabledTuiAgents(before.disabledTuiAgents, result.disabledTuiAgents))
   const hermesOnly = !hookSettingChanged && hermesLaunchNeedsPlugin(before, result)
-  if (hookSettingChanged || hermesOnly) {
+  const hooksEnabled = isLocalAgentStatusHooksEnabled(latestSettings)
+  if (
+    releaseHookLock &&
+    (hookSettingChanged || hermesOnly) &&
+    (!isAgentHookConsentProfile(latestSettings) || hooksEnabled)
+  ) {
     try {
       const [{ applyAgentStatusHooksEnabled }, { recordManagedHookInstallFailure }] =
         await Promise.all([
           import('../../agent-hooks/installation/managed-agent-hook-controls'),
           import('../../agent-hooks/installation/install-telemetry')
         ])
-      await applyAgentStatusHooksEnabled(latestSettings.agentStatusHooksEnabled, latestSettings, {
+      await applyAgentStatusHooksEnabled(hooksEnabled, latestSettings, {
         agents: hermesOnly ? ['hermes'] : undefined,
         userInitiated: true,
         shouldHydrateShellPath: app.isPackaged,
@@ -102,6 +121,7 @@ export async function applySettingsUpdateSideEffects(args: {
       console.warn('[settings] failed to reconcile managed agent hooks:', error)
     }
   }
+  releaseHookLock?.()
   if ('uiLanguage' in sanitizedArgs && before.uiLanguage !== result.uiLanguage) {
     await setMainUiLanguage(result.uiLanguage)
     rebuildAppMenu()

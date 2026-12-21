@@ -1,11 +1,12 @@
 import { existsSync } from 'node:fs'
 import {
   isAgentHookInstallAllowed,
+  isAgentHookInstallEnabled,
   type AgentHookConsentGlobalSettings
 } from '../../../../shared/agent-hook-listener/configuration/agent-hook-consent'
-import { isAgentStatusHooksEnabledForAgent } from '../../../../shared/agent-hook-listener/configuration/agent-status-hooks-setting'
 import type { GlobalSettings } from '../../../../shared/settings/global-settings-types'
 import { joinPendingAgentHookBirthProof } from '../../../agent-hooks/installation/agent-hook-birth-proof'
+import { acquireLocalTreatmentAgentHookLock } from '../../../agent-hooks/installation/agent-hook-operation-coordinator'
 import { getClaudeAgentViewService } from '../../../claude/agent-view/agent-view-service'
 import { probeRecentClaudeCliVersion } from '../../../claude/cli-capabilities/claude-hook-event-versions'
 import { removeClaudeAccountFolder } from '../../sign-in/claude-account-folder'
@@ -56,18 +57,22 @@ export async function runClaudeProfileSetup(args: {
   await args.removalWait()?.catch(() => {})
   // Wait for both login-shell env and any new-profile check before reading hook settings.
   await joinPendingAgentHookBirthProof(args.envReady)
-  const settings = args.getSettings()
-  const hookAllowed = isAgentHookInstallAllowed(settings, 'claude')
-  const hooks = hookAllowed && isAgentStatusHooksEnabledForAgent(settings, 'claude')
-  const claudeVersion = hooks ? await probeRecentClaudeCliVersion(args.resolveCommand()) : null
+  const initial = args.getSettings()
+  const claudeVersion = isAgentHookInstallEnabled(initial, 'claude')
+    ? await probeRecentClaudeCliVersion(args.resolveCommand())
+    : null
+  const releaseHookLock = await acquireLocalTreatmentAgentHookLock()
   try {
+    const live = args.getSettings()
+    const hookAllowed = releaseHookLock !== null && isAgentHookInstallAllowed(live, 'claude')
+    const hooks = hookAllowed && isAgentHookInstallEnabled(live, 'claude')
     const report = await args.runSetup({
       dataRoot: args.dataRoot,
       profile: args.profile,
       userHome: args.userHome(),
       userConfigDir: args.userConfigDir(),
       hooks,
-      claudeVersion: claudeVersion ?? undefined,
+      claudeVersion: hooks ? (claudeVersion ?? undefined) : undefined,
       ...(!hookAllowed ? { excludeManagedHooks: true } : {})
     })
     if (report.outcome === 'prepared' && hookAllowed) {
@@ -78,6 +83,7 @@ export async function runClaudeProfileSetup(args: {
     }
     return report
   } finally {
+    releaseHookLock?.()
     args.invalidateAccountHomes()
   }
 }

@@ -148,22 +148,15 @@ export class ProfilePreferences {
       changed = Object.entries(next).filter(
         ([key, value]) => updateKeys.has(key) && !Object.is(previousEntries.get(key), value)
       )
-      const rollback = createSettingsFlushRollback(runtime, switchWrites, previous, next, updates)
+      const rollback = createSettingsFlushRollback(runtime, switchWrites, previous, next, updates, {
+        onRailRollback: enablingRail ? () => publishLiveChanges() : undefined,
+        onConsentRollback: (restored) => notifySettingsChanged(this, restored)
+      })
       // Never let a later unrelated flush persist an unconfirmed choice.
       return {
         value: undefined,
         writtenHostIds: [],
-        rollback: () => {
-          rollback()
-          // A later matching edit looked unchanged against the tentative settings.
-          if (enablingRail) {
-            try {
-              publishLiveChanges()
-            } catch (error) {
-              console.error('[preferences] Settings rollback listener failed:', error)
-            }
-          }
-        },
+        rollback,
         rollbackOnIndeterminate: shouldRollbackSettingsOnIndeterminate(updates, enablingRail)
       }
     })

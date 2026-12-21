@@ -44,13 +44,19 @@ export function shouldRollbackSettingsOnIndeterminate(
   )
 }
 
+const CONSENT_ROLLBACK_KEYS = ['agentHookAdmission', 'agentHookPrompt', 'agentHookConsent'] as const
+
 /** Restores the keys a failed flush wrote unless a later write already replaced them. */
 export function createSettingsFlushRollback(
   runtime: { state: { settings: GlobalSettings } },
   switchWrites: SwitchWrites,
   previous: GlobalSettings,
   next: GlobalSettings,
-  updates: Partial<GlobalSettings>
+  updates: Partial<GlobalSettings>,
+  callbacks?: {
+    onRailRollback?: () => void
+    onConsentRollback?: (restored: Partial<GlobalSettings>) => void
+  }
 ): () => void {
   const previousEntries = new Map(Object.entries(previous))
   const updateKeys = new Set(Object.keys(updates))
@@ -101,5 +107,23 @@ export function createSettingsFlushRollback(
     )
     runtime.state.settings = restoredSettings
     retireAtRestCommandSettings(updateKeys)
+    const runNotify = (fn: () => void) => {
+      try {
+        fn()
+      } catch (error) {
+        console.error('[preferences] Settings rollback listener failed:', error)
+      }
+    }
+    if (callbacks?.onRailRollback) {
+      runNotify(callbacks.onRailRollback)
+    }
+    if (callbacks?.onConsentRollback) {
+      const keys = CONSENT_ROLLBACK_KEYS.filter((k) => k in updates)
+      if (keys.length > 0) {
+        // Invalidate readers after restoring rolled-back consent keys even if values compare equal.
+        const restored = Object.fromEntries(keys.map((k) => [k, Reflect.get(restoredSettings, k)]))
+        runNotify(() => callbacks.onConsentRollback!(restored))
+      }
+    }
   }
 }

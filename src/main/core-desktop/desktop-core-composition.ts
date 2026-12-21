@@ -15,6 +15,7 @@ import {
 import { BrowserExpectedUrlMismatch } from '../../shared/browser/client-hosting/browser-expected-url'
 import { BrowserClientPageCommandError } from '../browser/client-pages/execution/browser-client-page-command-failure'
 import { startDesktopAgentHooks } from '../agent-hooks/installation/managed-agent-hook-startup'
+import { bindLocalAgentHookOwner } from '../agent-hooks/installation/agent-hook-operation-coordinator'
 import { shouldInstallManagedHooks } from '../startup/configure-process'
 import { installFirstWorkRenameHookSubscription } from '../agent-hooks/first-work/first-work-rename-hook-subscription'
 import { installAgentTurnWorktreeActivity } from '../agent-hooks/runtime/agent-turn-worktree-activity'
@@ -214,6 +215,8 @@ export async function composeDesktopCore(
   deps: DesktopCoreComposition
 ): Promise<void> {
   const { store, paths, native } = deps
+  // Bind local hook write guard before any writer starts (no-op when switch is off).
+  bindLocalAgentHookOwner(store)
   // Load interrupted deletion records before listings so first paint shows Deleting.
   await prepareWorktreeRemovalsForStore(store)
   native.startObservers()

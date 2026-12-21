@@ -3,6 +3,7 @@ import {
   isAgentHookInstallAllowed
 } from '../../shared/agent-hook-listener/configuration/agent-hook-consent'
 import { pendingAgentHookBirthProof } from '../agent-hooks/installation/agent-hook-birth-proof'
+import { stopAndDrainLocalAgentHookOwner } from '../agent-hooks/installation/agent-hook-operation-coordinator'
 import { disposeAgentCliAutoUpdate } from '../runtime/construction/runtime-agent-cli-auto-update'
 import type { DesktopCore } from './desktop-core'
 import type { DesktopCoreProfile } from './desktop-core-startup-failure'
@@ -111,17 +112,20 @@ function stopPluginsAndSessions(
   return { pluginHostShutdown, codexBackfillRecoveryShutdown, structuredAgentSessionShutdown }
 }
 
-function cleanUpGrokHooksOnWindows(profile: DesktopCoreProfile): Promise<void> {
+async function cleanUpGrokHooksOnWindows(profile: DesktopCoreProfile): Promise<void> {
+  if (AGENT_HOOK_CONSENT_ACTIVE) {
+    await stopAndDrainLocalAgentHookOwner()
+  }
   // Windows bare hook paths lack POSIX ORCA_PANE_KEY guards, so remove Grok hooks on quit; bound cleanup because GROK_HOME can be a stalled network mount.
   if (process.platform !== 'win32') {
-    return Promise.resolve()
+    return
   }
   if (
     AGENT_HOOK_CONSENT_ACTIVE &&
     (pendingAgentHookBirthProof() !== null ||
       !isAgentHookInstallAllowed(profile.store?.getSettings(), 'grok'))
   ) {
-    return Promise.resolve()
+    return
   }
   return settleWithinMs(
     import('../agent-hooks/installation/managed-agent-hook-controls').then(

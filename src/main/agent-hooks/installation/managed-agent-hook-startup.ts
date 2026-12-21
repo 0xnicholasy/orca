@@ -8,6 +8,10 @@ import {
   runAfterAgentHookBirthProof,
   type BirthProofStore
 } from './agent-hook-birth-proof'
+import {
+  acquireLocalTreatmentAgentHookLock,
+  type AgentHookCoordinatorStore
+} from './agent-hook-operation-coordinator'
 import { recordManagedHookInstallFailure } from './install-telemetry'
 import { hydrateAgentCliShellPath } from './local-agent-cli-presence'
 import type { installManagedAgentHooks } from './managed-agent-hook-controls'
@@ -15,6 +19,7 @@ import type { installManagedAgentHooks } from './managed-agent-hook-controls'
 type StartupHookSettings = NonNullable<Parameters<typeof installManagedAgentHooks>[0]>
 
 export function reconcileStartupManagedAgentHooks(host: {
+  store?: AgentHookCoordinatorStore
   getSettings: () => StartupHookSettings
   isQuitting: () => boolean
   shouldHydrateShellPath: boolean
@@ -23,8 +28,10 @@ export function reconcileStartupManagedAgentHooks(host: {
     return
   }
   void import('./managed-agent-hook-controls')
-    .then(({ installManagedAgentHooks: installHooks }) => {
-      if (host.isQuitting()) {
+    .then(async ({ installManagedAgentHooks: installHooks }) => {
+      const release = await acquireLocalTreatmentAgentHookLock(host.store)
+      if (!release || host.isQuitting() || !isLocalAgentStatusHooksEnabled(host.getSettings())) {
+        release?.()
         return
       }
       return installHooks(host.getSettings(), {
@@ -32,7 +39,7 @@ export function reconcileStartupManagedAgentHooks(host: {
         onInstallError: recordManagedHookInstallFailure,
         shouldContinue: (agent) =>
           !host.isQuitting() && isAgentHookInstallEnabled(host.getSettings(), agent)
-      })
+      }).finally(release)
     })
     .catch((error: unknown) =>
       console.warn('[agent-hooks] failed to reconcile managed hooks on startup:', error)
@@ -60,6 +67,7 @@ export function startDesktopAgentHooks(host: {
   if (host.installManagedHooks) {
     runAfterAgentHookBirthProof(birthProof, () => {
       reconcileStartupManagedAgentHooks({
+        store: host.store,
         getSettings: () => host.store.getSettings(),
         isQuitting: host.isQuitting,
         shouldHydrateShellPath: host.isPackaged

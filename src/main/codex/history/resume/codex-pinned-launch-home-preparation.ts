@@ -1,4 +1,5 @@
 import { runSyncOrAfterAgentHookBirthProof } from '../../../agent-hooks/installation/agent-hook-birth-proof'
+import { acquireLocalTreatmentAgentHookLock } from '../../../agent-hooks/installation/agent-hook-operation-coordinator'
 import {
   AGENT_HOOK_CONSENT_ACTIVE,
   isAgentHookInstallAllowed
@@ -32,8 +33,11 @@ export function prepareCodexPinnedLaunchHome(
         (!AGENT_HOOK_CONSENT_ACTIVE || isAgentHookInstallAllowed(current, 'codex'))
       )
     }
+    const releaseHookLock = await acquireLocalTreatmentAgentHookLock()
     try {
-      if (isSystemHome) {
+      if (!releaseHookLock) {
+        // Coordinator is shutting down; skip hook repair.
+      } else if (isSystemHome) {
         if (!AGENT_HOOK_CONSENT_ACTIVE || isAgentHookInstallAllowed(deps.getSettings(), 'codex')) {
           await reconcileCodexHooksForLaunch()
         }
@@ -48,6 +52,8 @@ export function prepareCodexPinnedLaunchHome(
     } catch (error) {
       // Hook repair must not prevent launch in the verified home.
       console.warn('[codex-hook-service] failed to prepare automatic resume home:', error)
+    } finally {
+      releaseHookLock?.()
     }
     if (!isSystemHome) {
       await deps.getRuntimeHome()?.prepareAccountHistoryForPinnedHome(home)

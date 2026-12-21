@@ -1,4 +1,5 @@
 import { resolve } from 'node:path'
+import { AGENT_HOOK_CONSENT_ACTIVE } from '../../src/shared/agent-hook-listener/configuration/agent-hook-consent'
 import { ORCAD_LOCAL_SERVE_SELECTION_ENTRY } from '../../src/shared/remote-runtime/serve-supervisor/orcad-local-serve-selection'
 import { CLI_MAIN_ENTRY_NAMES } from './cli-main-entry-names'
 
@@ -100,6 +101,13 @@ export const MAIN_BUILD_ENTRY_POINTS: Record<string, string> = {
   'claude-profile-setup-worker-entry': resolve(
     'src/main/claude-accounts/profiles/setup/claude-profile-setup-worker-entry.ts'
   ),
+  ...(AGENT_HOOK_CONSENT_ACTIVE
+    ? {
+        'agent-hook-consent-worker-entry': resolve(
+          'src/main/agent-hooks/installation/agent-hook-consent-worker-entry.ts'
+        )
+      }
+    : {}),
   'profile-state-backup-worker-entry': resolve(
     'src/main/persistence/profile-state/backup/profile-state-backup-worker-entry.ts'
   ),

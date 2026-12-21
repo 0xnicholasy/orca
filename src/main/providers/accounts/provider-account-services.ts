@@ -6,6 +6,7 @@ import {
   pendingAgentHookBirthProof,
   runAfterAgentHookBirthProof
 } from '../../agent-hooks/installation/agent-hook-birth-proof'
+import { runLocalTreatmentAgentHookOperation } from '../../agent-hooks/installation/agent-hook-operation-coordinator'
 import type { Store } from '../../persistence/loading-store/store'
 import { RateLimitService } from '../../rate-limits/service/rate-limit-service'
 import { UsageReadingsStore } from '../../rate-limits/readings/usage-readings-store'
@@ -56,7 +57,9 @@ export function createProviderAccountServices(
   const agentView = getClaudeAgentViewService()
   // A profile created by this launch has no route yet; its first Agent View pass waits for one.
   runAfterAgentHookBirthProof(ensureAgentHookBirthProof(store), () => {
-    void agentView.reconcile(store.getSettings())
+    void runLocalTreatmentAgentHookOperation(() => agentView.reconcile(store.getSettings()), {
+      store
+    })
   })
   const rateLimits = new RateLimitService()
   if (options.readingsFilePath) {
@@ -139,7 +142,10 @@ export function createProviderAccountServices(
   store.onSettingsChanged((updates, settings) => {
     const birthProof = pendingAgentHookBirthProof()
     runAfterAgentHookBirthProof(birthProof, () => {
-      void agentView.reconcile(birthProof ? store.getSettings() : settings)
+      void runLocalTreatmentAgentHookOperation(
+        () => agentView.reconcile(birthProof ? store.getSettings() : settings),
+        { store }
+      )
     })
     if (
       'disabledTuiAgents' in updates ||

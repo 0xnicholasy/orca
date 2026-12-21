@@ -1,6 +1,7 @@
 import {
   isAgentHookConsentProfile,
   isAgentHookInstallAllowed,
+  isAgentHookInstallAllowedPure,
   isLocalAgentStatusHooksEnabled,
   readAgentHookPrompt,
   type AgentHookConsentGlobalSettings
@@ -276,8 +277,6 @@ export async function applyAgentStatusHooksEnabled(
   settings: ManagedHookSettings = null,
   options: ApplyOptions = {}
 ): Promise<AgentHookInstallStatus[]> {
-  const isAllowed = (agent: AgentHookTarget) =>
-    isAgentHookInstallAllowed(settings, agent, options.consentActive)
   if (!enabled) {
     if (
       isAgentHookConsentProfile(settings, options.consentActive) &&
@@ -297,7 +296,9 @@ export async function applyAgentStatusHooksEnabled(
     .filter((agent) => !options.agents || options.agents.includes(agent))
   const installed = await installManagedAgentHooks(settings, options)
   const disabledToRemove = disabled.filter(
-    (agent) => !options.shouldContinue?.(agent) && isAllowed(agent)
+    (agent) =>
+      !options.shouldContinue?.(agent) &&
+      isAgentHookInstallAllowedPure(settings, agent, options.consentActive)
   )
   if (disabledToRemove.length === 0 || options.keepSharedEntries) {
     return installed

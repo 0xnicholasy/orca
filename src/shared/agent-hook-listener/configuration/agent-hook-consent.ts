@@ -124,6 +124,12 @@ export function isLocalAgentStatusHooksEnabled(
 }
 
 export type AgentHookInstallPermission = (agent: string) => boolean
+export type AgentHookLiveInstallGuard = (agent: AgentHookConsentTarget, active: boolean) => boolean
+
+const GUARD = Symbol.for('orca.agentHook.liveInstallGuard')
+export const setAgentHookLiveInstallGuard = (g: AgentHookLiveInstallGuard | null): void => {
+  ;(globalThis as { [GUARD]?: AgentHookLiveInstallGuard | null })[GUARD] = g
+}
 
 /** Reads current settings on each check when consent is active; undefined when off so callers avoid extra reads. */
 export function agentHookInstallPermission(
@@ -135,7 +141,18 @@ export function agentHookInstallPermission(
     : undefined
 }
 
-/** Outside a consent profile every agent installs by default; inside one, only when master is `'all'` and not declined. */
+export const isAgentHookInstallAllowedPure = (
+  s: ConsentSettings,
+  agent: string,
+  active = AGENT_HOOK_CONSENT_ACTIVE
+): boolean =>
+  !isAgentHookConsentProfile(s, active) ||
+  !isAgentHookConsentTarget(agent) ||
+  (hasValidAgentHookConsentFields(s) &&
+    readAgentHookPrompt(s) === 'all' &&
+    readAgentHookConsent(s, agent) !== 'declined')
+
+/** Outside a consent profile every agent installs by default; inside one, consults the owner's live guard when bound. */
 export function isAgentHookInstallAllowed(
   settings: ConsentSettings,
   agent: string,
@@ -144,11 +161,8 @@ export function isAgentHookInstallAllowed(
   if (!isAgentHookConsentProfile(settings, active) || !isAgentHookConsentTarget(agent)) {
     return true
   }
-  return (
-    hasValidAgentHookConsentFields(settings) &&
-    readAgentHookPrompt(settings) === 'all' &&
-    readAgentHookConsent(settings, agent) !== 'declined'
-  )
+  const guard = (globalThis as { [GUARD]?: AgentHookLiveInstallGuard | null })[GUARD]
+  return guard ? guard(agent, active) : isAgentHookInstallAllowedPure(settings, agent, active)
 }
 
 export function isAgentHookInstallEnabled(

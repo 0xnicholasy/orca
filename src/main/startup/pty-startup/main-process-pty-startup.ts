@@ -35,6 +35,7 @@ import {
   isAgentStatusHooksEnabledForAgent
 } from '../../../shared/agent-hook-listener/configuration/agent-status-hooks-setting'
 import { pendingAgentHookBirthProof } from '../../agent-hooks/installation/agent-hook-birth-proof'
+import { acquireLocalTreatmentAgentHookLock } from '../../agent-hooks/installation/agent-hook-operation-coordinator'
 import { agentHookServer } from '../../agent-hooks/server/agent-hook-server'
 import { createLocalTmuxManagedPtyResolver } from '../../agent-hooks/observations/local-tmux-managed-pty'
 import { installLocalHookRootEvidence } from '../../agent-hooks/observations/local-hook-root-evidence'
@@ -192,16 +193,18 @@ export function startTerminalRuntimeStartupServices(): WindowsDesktopStartupServ
             ? Promise.all([imports, birthProof]).then(([mods]) => mods)
             : imports
           void ready
-            .then(([{ reconcileRetainedCodexHookHomes }, { codexHookService }]) => {
-              const currentSettings = birthProof ? state.store?.getSettings() : settings
-              if (!isAgentHookInstallAllowed(currentSettings, 'codex')) {
+            .then(async ([{ reconcileRetainedCodexHookHomes }, { codexHookService }]) => {
+              const release = await acquireLocalTreatmentAgentHookLock(state.store)
+              const currentSettings = state.store?.getSettings() ?? settings
+              if (!release || !isAgentHookInstallAllowed(currentSettings, 'codex')) {
+                release?.()
                 return
               }
               return reconcileRetainedCodexHookHomes({
                 hookService: codexHookService,
                 hooksEnabled: isAgentStatusHooksEnabledForAgent(currentSettings, 'codex'),
                 runtimeHomePaths
-              })
+              }).finally(release)
             })
             .catch((error) =>
               console.warn('[codex-hook-service] retained Codex home reconcile failed:', error)
