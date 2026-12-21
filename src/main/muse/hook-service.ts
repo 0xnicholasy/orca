@@ -45,7 +45,7 @@ import {
   serializeMuseSettings
 } from './hook-config-json'
 
-export function getManagedScript(target: 'local' | 'posix' = 'local'): string {
+function getManagedScript(target: 'local' | 'posix' = 'local'): string {
   if (target === 'local' && process.platform === 'win32') {
     return [
       '@echo off',

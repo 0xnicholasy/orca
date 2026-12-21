@@ -40,7 +40,7 @@ import {
   JCODE_HOOK_EVENTS
 } from './hook-settings'
 
-export function getManagedScript(target: 'local' | 'posix' = 'local'): string {
+function getManagedScript(target: 'local' | 'posix' = 'local'): string {
   if (target === 'local' && process.platform === 'win32') {
     // Windows stdin is drained or null; post JCODE_HOOK_PAYLOAD through a temp file instead.
     const payloadFile = '!ORCA_JCODE_PAYLOAD_FILE!'
